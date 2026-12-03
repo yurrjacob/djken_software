@@ -90,7 +90,10 @@ enum SelfTest {
                 else { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512) }
                 if blk > 14 * 44100 / 512 { for i in 0..<512 { tail = max(tail, abs(oL[i])) } }
             }
-            expect(tail < 0.001, "\(fx.name) fades away after you let go (level after 13 s: \(tail))")
+            let parts: [(String, Float)] = [("hpf", e.hpf.ol), ("lpf", e.lpf.ol), ("crush", e.crush.ol), ("bpf", e.bpf.ol), ("delay", e.delay.ol), ("spiral", e.spiral.ol),
+                ("spiralDn", e.spiralDn.ol), ("dub", e.dub.ol), ("outEcho", e.outEcho.ol), ("rev", e.rev.ol), ("shim", e.shim.ol), ("revUp", e.revUp.ol), ("revDn", e.revDn.ol)]
+            let loud = parts.filter { abs($0.1) > 0.0005 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+            expect(tail < 0.001, "\(fx.name) fades away after you let go (level after 13 s: \(tail)) \(loud)")
         }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {

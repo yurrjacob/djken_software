@@ -71,7 +71,10 @@ final class Echo {
             a += k1300 * (yl - a); b += k1300 * (yr - b); c += k140 * (a - c); e += k140 * (b - e)
             yl = tanh((a - c) * 1.5) / 1.5; yr = tanh((b - e) * 1.5) / 1.5
         case .spiral: a += k250 * (yl - a); b += k250 * (yr - b); yl = tanh(yl - a); yr = tanh(yr - b)
-        case .bpf: a += k1300 * (yl - a); b += k1300 * (yr - b); c += k250 * (a - c); e += k250 * (b - e); yl = (a - c) * 1.4; yr = (b - e) * 1.4
+        case .bpf: // the boost is for what you hear; the repeats get the plain band so they fade
+            a += k1300 * (yl - a); b += k1300 * (yr - b); c += k250 * (a - c); e += k250 * (b - e)
+            dl.push(il * send + ((a - c) * 0.8 + (b - e) * 0.2) * fb, ir * send + ((b - e) * 0.8 + (a - c) * 0.2) * fb)
+            ol = (a - c) * 1.4; or = (b - e) * 1.4; return
         case .clean: break
         }
         dl.push(il * send + (yl * 0.8 + yr * 0.2) * fb, ir * send + (yr * 0.8 + yl * 0.2) * fb)
@@ -544,7 +547,7 @@ final class Engine {
             glide(to: tgtBeat + (n - offset - tgtT0) / (Double(sr) * 60 / tgtBpm), bpm: tgtBpm, frames: frames)
         }
         let spb = self.spb
-        let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.72
+        let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.65 // at most 0.85 kept per repeat: even full feedback dies out within about 10 seconds
         let wet = k[4] * 1.2, size = 0.5 + k[5] * 1.5, rt = 0.8 + k[5] * 7
         rev.config(size, rt); shim.config(size * 1.2, rt * 1.6); revDn.config(size * 1.2, rt * 1.5)
         if revUp.on { revUpT = min(1, revUpT + Float(frames) / (4 * Float(spb))) }
