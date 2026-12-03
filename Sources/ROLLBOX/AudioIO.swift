@@ -35,10 +35,10 @@ final class AudioIO {
     private var currentDevice = AudioObjectID(kAudioObjectUnknown)
 
     private func start(procs: [AudioObjectID], device: (id: AudioObjectID, uid: String, name: String)) throws {
-        let desc = CATapDescription(processes: procs, andDeviceUID: device.uid, withStream: 0)
+        let desc = CATapDescription(__processes: procs.map { NSNumber(value: $0) }, andDeviceUID: device.uid, withStream: 0)
         desc.name = "ROLLBOX"
         desc.isPrivate = true
-        desc.muteBehavior = .muted // rekordbox is only heard through ROLLBOX while the tap exists
+        desc.muteBehavior = CATapMuteBehavior.muted // rekordbox is only heard through ROLLBOX while the tap exists
         var tap = AudioObjectID(kAudioObjectUnknown)
         try check(AudioHardwareCreateProcessTap(desc, &tap), "Allow ROLLBOX to record system audio in System Settings > Privacy & Security")
         tapID = tap

@@ -30,13 +30,22 @@ let PAD_KEYS = ["a", "s", "d", "f", "z", "x", "c", "v"]
 let COLORS = ["#9d5cff", "#ff6a1f", "#22d3ee", "#ff4fa3", "#3ddc97", "#ff4d5e", "#facc15", "#f2f2f4"]
 
 final class Model: ObservableObject {
-    @Published var bpmText = "···", stateText = "LISTENING", locked = false, beat = -1, tapMode = false
+    @Published var bpmText = "···"
+    @Published var stateText = "LISTENING"
+    @Published var locked = false
+    @Published var beat = -1
+    @Published var tapMode = false
     @Published var padsOn = [Bool](repeating: false, count: 8)
     @Published var knobs: [Double]
     @Published var slots: [FX]
-    @Published var audioText = "Open rekordbox", audioOK = false, midiText = "Plug in LPD8", midiOK = false
-    @Published var recording = false, recNote = ""
-    @Published var learning = false, armed: Int? = nil // 0-7 pads, 100+ knobs
+    @Published var audioText = "Open rekordbox"
+    @Published var audioOK = false
+    @Published var midiText = "Plug in LPD8"
+    @Published var midiOK = false
+    @Published var recording = false
+    @Published var recNote = ""
+    @Published var learning = false
+    @Published var armed: Int? = nil // 0-7 pads, 100+ knobs
     @Published var accentHex: String { didSet { UserDefaults.standard.set(accentHex, forKey: "accent") } }
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); send(Event(kind: .vol, a: volume)) } }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
