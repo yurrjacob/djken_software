@@ -149,9 +149,10 @@ final class Model: ObservableObject {
         let d = UserDefaults.standard
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
-        slots = saved.count == 4 ? saved : [.hpfecho, .crushecho, .riser, .reverb]
+        let rmxDefaults: [FX] = [.riser, .delay, .hpfecho, .brake]
+        slots = saved.count == 4 ? zip(saved, rmxDefaults).map { FX.rmx.contains($0) ? $0 : $1 } : rmxDefaults // anything not on an RMX-1000 goes back to the default
         let savedRolls = ((d.array(forKey: "rolls") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
-        rolls = savedRolls.count == 4 ? savedRolls : [.r2, .r4, .r8, .r16]
+        rolls = savedRolls.count == 4 ? savedRolls.map { $0 == .r32 ? .r16 : $0 } : [.r1, .r2, .r4, .r8]
         midiMap = ((d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]).filter { $0.key.contains(":") } // drop the old format
         setups = (d.data(forKey: "setups").flatMap { try? JSONDecoder().decode([Setup].self, from: $0) }) ?? []
         setupName = d.string(forKey: "setup") ?? "Main"
@@ -801,7 +802,7 @@ struct PadsCard: View {
     var body: some View {
         Card("PADS", help: "Hold a pad to play it, let go to stop. Top row: effects. Bottom row: drum rolls using the drum sound you picked. Click ⌄ on any pad to change what it does. Pads match the LPD8: 5 to 8 on top, 1 to 4 below.") {
             VStack(alignment: .leading, spacing: 12) {
-                RowLabel("EFFECTS", "hold to play")
+                RowLabel("EFFECTS", "build up, break down, release")
                 HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
                 HStack {
                     RowLabel("DRUM ROLLS", "hold to play")
@@ -847,10 +848,6 @@ struct PadView: View {
                         ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
                     } else {
                         ForEach(FX.groups, id: \.0) { g in Section(g.0) { ForEach(g.1, id: \.self) { c in Button(c.name) { m.setPad(i, c) } } } }
-                        Section("Your sounds") {
-                            ForEach(FX.own.filter { !m.ownPaths[$0.ownSlot!].isEmpty }, id: \.self) { c in Button(m.name(c)) { m.setPad(i, c) } }
-                            Button("Load a sound file…") { m.loadOwnSound(forPad: i) }
-                        }
                     }
                 } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
