@@ -63,8 +63,10 @@ final class Echo {
         case .hpf: a += k900 * (yl - a); b += k900 * (yr - b); yl -= a; yr -= b
         case .lpf: a += k1400 * (yl - a); b += k1400 * (yr - b); yl = a; yr = b
         case .crush:
+            // the crunch goes on what you hear only; the repeats stay clean so they fade to silence
             cnt += 1; if cnt >= 6 { cnt = 0; hl = (yl * 12).rounded() / 12; hr = (yr * 12).rounded() / 12 }
-            yl = hl; yr = hr
+            dl.push(il * send + (yl * 0.8 + yr * 0.2) * fb * 0.9, ir * send + (yr * 0.8 + yl * 0.2) * fb * 0.9)
+            ol = hl; or = hr; return
         case .dub:
             a += k1300 * (yl - a); b += k1300 * (yr - b); c += k140 * (a - c); e += k140 * (b - e)
             yl = tanh((a - c) * 1.5) / 1.5; yr = tanh((b - e) * 1.5) / 1.5
