@@ -129,6 +129,9 @@ final class Model: ObservableObject {
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); send(Event(kind: .vol, a: volume)) } }
     @Published var snap: Bool { didSet { UserDefaults.standard.set(snap, forKey: "snap"); send(Event(kind: .snap, a: snap ? 1 : 0)) } }
     @Published var oneRoll: Bool { didSet { UserDefaults.standard.set(oneRoll, forKey: "oneRoll"); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)) } }
+    @Published var metro = false { didSet { pushMetro() } }
+    @Published var metroVol: Double { didSet { UserDefaults.standard.set(metroVol, forKey: "metroVol"); pushMetro() } }
+    func pushMetro() { send(Event(kind: .metro, a: metro ? 1 : 0, b: metroVol)) }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
 
     let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater(), link = LinkClock()
@@ -165,6 +168,7 @@ final class Model: ObservableObject {
         timing = d.object(forKey: "timing") as? Double ?? 0
         snap = d.object(forKey: "snap") as? Bool ?? true
         oneRoll = d.object(forKey: "oneRoll") as? Bool ?? true
+        metroVol = d.object(forKey: "metroVol") as? Double ?? 0.5
         useLink = d.object(forKey: "useLink") as? Bool ?? true
         let op = (d.array(forKey: "own") as? [String]) ?? []; ownPaths = op.count == 4 ? op : ["", "", "", ""]
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
@@ -196,7 +200,7 @@ final class Model: ObservableObject {
         let a = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         a.schedule(deadline: .now() + 1, repeating: 1); a.setEventHandler { t.analyze() }; a.resume(); analysis = a
         for i in 0..<8 { sendKnob(i) }
-        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0)); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0))
+        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0)); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)); pushMetro()
         bpmText = "···"; lastSound = Date()
         for i in 0..<8 where !held[i].isEmpty { send(Event(kind: .padOn, id: fx(i).rawValue)) } // keep held pads going on the new sound source
         if recording { recRead = e.recW; send(Event(kind: .rec, a: 1)) } // and keep recording without a glitch
@@ -724,6 +728,12 @@ struct TempoCard: View {
                     }
                     HStack(spacing: 8) {
                         ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 3).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 22, height: 8) }
+                        Button { m.metro.toggle() } label: {
+                            Image(systemName: "metronome.fill").font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                                .frame(width: 30, height: 22).background(Capsule().fill(m.metro ? m.accent : CARD2)).overlay(Capsule().stroke(LINE))
+                        }.buttonStyle(.plain).padding(.leading, 4)
+                        .explains("Metronome: a click on every beat (higher on beat 1). During a set it plays only in your headphones, never on the speakers.", m)
                     }
                     HStack(spacing: 6) {
                         Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
@@ -1107,6 +1117,8 @@ struct SettingsPage: View {
             Card("SOUND") {
                 row("Volume") { Slider(value: $m.volume, in: 0...1.5) }
                 note("Overall level of everything ROLLBOX plays.")
+                row("Metronome") { HStack { Toggle("", isOn: $m.metro).labelsHidden().toggleStyle(.switch); Slider(value: $m.metroVol, in: 0.05...1) } }
+                note("Clicks on every beat, higher on beat 1. With the FLX4 it plays only in your headphones. With the test beat or no music it plays on your Mac.")
                 row("Drum timing") {
                     HStack(spacing: 10) {
                         Pill("◀ Earlier", height: 32) { m.timing = max(-40, m.timing - 5) }

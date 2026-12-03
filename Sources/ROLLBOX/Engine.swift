@@ -277,7 +277,7 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll, link }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll, link, metro }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -293,6 +293,8 @@ final class Engine {
     // the grid glides toward the newest tempo estimate (or Link) instead of jumping, so rolls never stutter
     var tgtOn = false, tgtT0: Double = 0, tgtBeat: Double = 0, tgtBpm: Double = 120
     var lastHitBeat: Double = -1e9
+    // metronome: a click on every beat, higher on beat 1 of the bar
+    var metro = false, metroVol: Float = 0.5, lastClickBeat: Double = -1, clickEnv: Float = 0, clickPh: Float = 0, clickFreq: Float = 1200
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
@@ -388,6 +390,7 @@ final class Engine {
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
         case .oneRoll: oneRoll = e.a > 0
+        case .metro: metro = e.a > 0; metroVol = Float(e.b); lastClickBeat = beatAt(n).rounded(.down)
         case .link: linked = e.a > 0; if linked { tapMode = false }; tgtOn = false
         case .setBpm: tgtOn = false; let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
         case .none: break
@@ -528,7 +531,8 @@ final class Engine {
     }
 
     // audio thread. hostMicros: when this block reaches the speakers, on the Link clock (nil if unknown).
-    func process(inL: UnsafePointer<Float>?, inR: UnsafePointer<Float>?, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>, frames: Int, hostMicros: Int64? = nil) {
+    // clickOut: where the metronome goes (the headphones); nil = mixed into the main output
+    func process(inL: UnsafePointer<Float>?, inR: UnsafePointer<Float>?, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>, frames: Int, hostMicros: Int64? = nil, clickOut: UnsafeMutablePointer<Float>? = nil) {
         if os_unfair_lock_trylock(lock) {
             let c = pendingCount
             for i in 0..<c { local[i] = pending[i] }
@@ -574,6 +578,7 @@ final class Engine {
         let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue], siren = held[FX.siren.rawValue]
         let nzRate = nz ? 1 / (0.25 * fspb) : 1 / fspb
         let lfoStep = TAU / sr * 0.3
+        let clickDecay = exp(-1 / (0.012 * sr)) // a short tick
 
         for i in 0..<frames {
             var l = inL?[i] ?? 0, r = inR?[i] ?? 0
@@ -661,6 +666,14 @@ final class Engine {
             outL[i] = yl; outR[i] = yr
             if abs(yl) > pkOut { pkOut = abs(yl) }
             if recOn { recL[recW] = yl; recR[recW] = yr; recW = recW + 1 == recCap ? 0 : recW + 1 }
+            // metronome (never recorded)
+            var click: Float = 0
+            if metro {
+                let bi = bp.rounded(.down)
+                if bi != lastClickBeat { lastClickBeat = bi; clickEnv = 1; clickPh = 0; clickFreq = Int(bi).quotientAndRemainder(dividingBy: 4).remainder == 0 ? 2000 : 1200 }
+            }
+            if clickEnv > 1e-4 { clickPh += clickFreq / sr; click = sin(TAU * clickPh) * clickEnv * metroVol * 0.6; clickEnv *= clickDecay }
+            if let co = clickOut { co[i] = click } else if click != 0 { outL[i] += click; outR[i] += click }
             n += 1
         }
         statBeat = beatAt(n)
