@@ -82,14 +82,14 @@ enum SelfTest {
         expect(br.rolling && br.rollDiv == 0.5, "after the build-up, the held 1/8 pad rolls at 1/8 again")
         expect(!after([(.r4, true), (.r8, true), (.r4, false), (.r8, false)]).rolling, "letting go of every roll pad stops the roll")
         // Link: two clocks on one Mac must find each other and share tempo and beat (like rekordbox and ROLLBOX)
-        let a = LinkClock(), b = LinkClock(); a.enable(true); b.enable(true)
+        let la = LinkClock(), lb = LinkClock(); la.enable(true); lb.enable(true)
         var waited = 0.0
-        while (a.peers == 0 || b.peers == 0) && waited < 8 { Thread.sleep(forTimeInterval: 0.25); waited += 0.25 }
-        a.setTempo(131.5); Thread.sleep(forTimeInterval: 1.5)
-        let ba = a.now(ahead: 0), bb = b.now(ahead: 0)
-        expect(a.peers > 0 && abs(bb.bpm - 131.5) < 0.01 && abs(ba.beat - bb.beat) < 0.02,
-               "Link: two apps on one Mac share tempo and beat (peers \(a.peers), bpm \(bb.bpm), beat gap \(abs(ba.beat - bb.beat)))")
-        a.enable(false); b.enable(false)
+        while (la.peers == 0 || lb.peers == 0) && waited < 8 { Thread.sleep(forTimeInterval: 0.25); waited += 0.25 }
+        la.setTempo(131.5); Thread.sleep(forTimeInterval: 1.5)
+        let ba = la.now(ahead: 0), bb = lb.now(ahead: 0)
+        expect(la.peers > 0 && abs(bb.bpm - 131.5) < 0.01 && abs(ba.beat - bb.beat) < 0.02,
+               "Link: two apps on one Mac share tempo and beat (peers \(la.peers), bpm \(bb.bpm), beat gap \(abs(ba.beat - bb.beat)))")
+        la.enable(false); lb.enable(false)
         return ok
     }
 }
