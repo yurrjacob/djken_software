@@ -133,6 +133,7 @@ final class Model: ObservableObject {
 
     let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater()
     private(set) var engine: Engine?
+    @Published var idleOn = false // no rekordbox, no test beat: pads still play on the Mac's speakers
     private var tempo: Tempo?
     private var held = [Set<String>](repeating: [], count: 8)
     private var timers: [Timer] = [], analysis: DispatchSourceTimer?
@@ -190,16 +191,19 @@ final class Model: ObservableObject {
         guard !demoOn else { return }
         io.poll()
         switch io.state {
-        case .running(let dev): audioOK = true; audioText = "rekordbox → \(dev)"
-        case .waiting(let s): audioOK = false; audioText = s
-        case .failed(let s): audioOK = false; audioText = s
+        case .running(let dev):
+            if idleOn { demo.stop(); idleOn = false }
+            audioOK = true; audioText = "rekordbox → \(dev)"
+        case .waiting(let s), .failed(let s):
+            if !idleOn, let e = try? demo.start(nil) { attach(e); idleOn = true }
+            audioOK = false; audioText = s + " (pads play on your Mac)"
         }
     }
     func toggleDemo() {
         if demoOn {
             demo.stop(); demoOn = false; engine = nil; pollAudio()
         } else {
-            io.stop()
+            io.stop(); if idleOn { demo.stop(); idleOn = false }
             do { attach(try demo.start(demoStyle)); demo.rate = demoBpm / demoStyle.bpm; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
             catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
@@ -246,14 +250,14 @@ final class Model: ObservableObject {
     private func refresh() {
         if clockOn && Date().timeIntervalSince(lastClock) > 1 { clockOn = false; send(Event(kind: .clock, a: 0)) }
         guard let e = engine else { return }
-        let showing = e.locked || e.tapMode || e.clockBpm > 0
+        let showing = e.locked || e.tapMode || e.clockBpm > 0 || idleOn
         if showing || bpmText != "···" { bpmText = String(format: "%.1f", e.bpm) }
         tapMode = e.tapMode; locked = showing
-        stateText = e.tapMode ? "SET BY HAND" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
+        stateText = idleOn && !e.tapMode ? "NO MUSIC" : e.tapMode ? "SET BY HAND" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
         let b = e.statBeat, f = b - b.rounded(.down)
         beat = f < 0.4 ? ((Int(b.rounded(.down)) % 4) + 4) % 4 : -1
         if e.pkIn > 0.003 { lastSound = Date() }; e.pkIn = 0
-        audioSilent = !demoOn && audioOK && Date().timeIntervalSince(lastSound) > 8
+        audioSilent = !demoOn && !idleOn && audioOK && Date().timeIntervalSince(lastSound) > 8
         drainRecording()
         if let p = player, playing != nil { playProgress = p.duration > 0 ? p.currentTime / p.duration : 0; if !p.isPlaying { playing = nil } }
     }
@@ -742,7 +746,7 @@ struct ConnectionsCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
         let lpd = m.midiDevices.first { Device.of($0) == .lpd }
-        Card("CONNECTIONS", help: "Green means it's working. No controller? You can still click the pads and use the keyboard. Test beat plays a built-in loop so you can try everything without rekordbox.") {
+        Card("CONNECTIONS", help: "Green means it's working. Without rekordbox the pads still play through your Mac's speakers, at 120 BPM or whatever BPM you type in. No controller? Click the pads or use the keyboard. Test beat plays a built-in loop so you can try the effects too.") {
             VStack(alignment: .leading, spacing: 10) {
                 Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8 connected" : m.midiDevices.first ?? "No controller (mouse and keys work)")
                 HStack(spacing: 8) {
