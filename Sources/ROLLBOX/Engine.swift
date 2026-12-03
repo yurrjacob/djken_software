@@ -244,7 +244,7 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -253,6 +253,7 @@ final class Engine {
     // tempo grid
     var n: Double = 0, bpm: Double = 120, gridT0: Double = 0, gridBeat: Double = 0, offset: Double = 0
     var tapMode = false, mult: Double = 1, clockBpm: Double = 0
+    var snap = true // rolls wait for the next beat before they start
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
@@ -332,6 +333,7 @@ final class Engine {
         case .grid: if !tapMode { anchor(e.a, e.b, keep: 0.4) }
         case .tap: tap(lat: e.a)
         case .rec: recOn = e.a > 0
+        case .snap: snap = e.a > 0
         case .none: break
         }
     }
@@ -354,9 +356,16 @@ final class Engine {
         voices[nextVoice] = Voice(buf: drum, p: 0, rate: rate, g: k[0], live: true); nextVoice = (nextVoice + 1) % voices.count
     }
     private func startRoll(_ d: Double) {
-        // quantize: hit now if we are just past a grid point, else wait for the next one
-        let q = min(d, 1), bp = beatAt(n), lo = (bp / q).rounded(.down) * q
-        if bp - lo < 0.15 * q { hit(); rollNext = lo + d } else { rollNext = lo + q }
+        let bp = beatAt(n)
+        if snap {
+            // start on the next beat (or right now if we are only just past one)
+            let lo = bp.rounded(.down)
+            if bp - lo < 0.12 { hit(); rollNext = lo + d } else { rollNext = lo + 1 }
+        } else {
+            // start right away, then fall onto the grid
+            hit(); rollNext = (bp / d).rounded(.down) * d + d
+            if rollNext - bp < 0.5 * d { rollNext += d }
+        }
         rollDiv = d; rolling = true
     }
     private func press(_ id: Int) {

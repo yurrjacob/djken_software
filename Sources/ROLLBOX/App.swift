@@ -120,6 +120,7 @@ final class Model: ObservableObject {
     @Published var keyMap: [String: Int] { didSet { UserDefaults.standard.set(keyMap, forKey: "keymap") } }
     @Published var accentHex: String { didSet { UserDefaults.standard.set(accentHex, forKey: "accent") } }
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); send(Event(kind: .vol, a: volume)) } }
+    @Published var snap: Bool { didSet { UserDefaults.standard.set(snap, forKey: "snap"); send(Event(kind: .snap, a: snap ? 1 : 0)) } }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
 
     let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater()
@@ -147,6 +148,7 @@ final class Model: ObservableObject {
         accentHex = d.string(forKey: "accent") ?? COLORS[0]
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
+        snap = d.object(forKey: "snap") as? Bool ?? true
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
         midi.onCC = { [weak self] dev, ch, c, v in DispatchQueue.main.async { self?.midiCC(dev, ch, c, v) } }
@@ -169,7 +171,7 @@ final class Model: ObservableObject {
         let a = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         a.schedule(deadline: .now() + 1, repeating: 1); a.setEventHandler { t.analyze() }; a.resume(); analysis = a
         for i in 0..<8 { sendKnob(i) }
-        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing))
+        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0))
         bpmText = "···"; lastSound = Date()
     }
     private func pollAudio() {
@@ -474,7 +476,7 @@ struct TopBar: View {
         HStack(spacing: 32) {
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 6).fill(m.accent).frame(width: 18, height: 18)
-                Text("ROLLBOX").font(.system(size: 14, weight: .bold)).tracking(4)
+                Text("ROLLBOX").font(.system(size: 14, weight: .bold)).tracking(4).foregroundStyle(.white)
             }
             HStack(spacing: 6) {
                 ForEach(Tab.allCases, id: \.self) { t in
@@ -616,7 +618,14 @@ struct PadsCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 RowLabel("EFFECTS", "hold to play")
                 HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
-                RowLabel("DRUM ROLLS", "hold to play").padding(.top, 10)
+                HStack {
+                    RowLabel("DRUM ROLLS", "hold to play")
+                    Spacer()
+                    Toggle(isOn: $m.snap) { Text("Snap to beat").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
+                        .toggleStyle(.switch).controlSize(.small)
+                        .explains("Snap to beat ON: a roll waits for the next beat before it starts, so it is always in time. OFF: it starts the instant you hit the pad.", m)
+                    HelpDot("Snap to beat ON: when you hit a roll pad, the roll waits for the next beat, so it always starts in time (like the RMX-1000). OFF: it starts the moment you hit the pad.")
+                }.padding(.top, 10)
                 HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
             }
         }
@@ -696,7 +705,7 @@ struct KnobView: View {
             ZStack {
                 Circle().trim(from: 0, to: 0.75).stroke(Color.white.opacity(0.1), style: StrokeStyle(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(135))
                 Circle().trim(from: 0, to: 0.75 * v).stroke(m.accent, style: StrokeStyle(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(135))
-                Text(m.knobText(i)).font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                Text(m.knobText(i)).font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(.white)
             }
             .frame(width: 56, height: 56)
             .contentShape(Circle())
@@ -832,7 +841,7 @@ struct SettingsPage: View {
                     }
                 }.frame(height: 150)
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
-                    row("Version") { Text(u.versionText).monospacedDigit() }
+                    row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
                     row("") { HStack(spacing: 10) { Pill("Check now", height: 32) { u.check() }; if u.available != nil { Pill("Update now", fill: m.accent, height: 32) { u.install() } } } }
                     Text(u.status).font(.system(size: 13)).foregroundStyle(DIM).padding(.leading, 130)
                 }
@@ -840,8 +849,16 @@ struct SettingsPage: View {
             Card("SOUND") {
                 row("Volume") { Slider(value: $m.volume, in: 0...1.5) }
                 note("Overall level of everything ROLLBOX plays.")
-                row("Drum timing") { Slider(value: $m.timing, in: -40...40) }
-                note("If drum rolls land a little early or late, slide this until they sit on the beat.")
+                row("Drum timing") {
+                    HStack(spacing: 10) {
+                        Pill("◀ Earlier", height: 32) { m.timing = max(-40, m.timing - 5) }
+                        Text(m.timing == 0 ? "On the beat" : m.timing < 0 ? "\(Int(-m.timing)) ms earlier" : "\(Int(m.timing)) ms later")
+                            .font(.system(size: 14, weight: .semibold)).monospacedDigit().foregroundStyle(.white).frame(width: 130)
+                        Pill("Later ▶", height: 32) { m.timing = min(40, m.timing + 5) }
+                        if m.timing != 0 { Pill("Reset", height: 32) { m.timing = 0 } }
+                    }
+                }
+                note("Leave this alone unless the drum rolls sound slightly off. Play Test beat or a track, hold a roll: if the drums come in just after the kick, press Earlier. If they come in just before it, press Later.")
                 row("Audio access") { Pill("Open permission settings", height: 32) { NSWorkspace.shared.open(PERMISSION_URL) } }
                 note("If ROLLBOX can't hear rekordbox, switch ROLLBOX on under Screen & System Audio Recording.")
             }
