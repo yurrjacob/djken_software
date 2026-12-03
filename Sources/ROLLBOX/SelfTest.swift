@@ -76,6 +76,22 @@ enum SelfTest {
             }
             expect(worst > 0.45 * d * beat, "\(fx.name) never double-hits when pressed just after a beat (closest gap \(Int(worst * 1000)) ms)")
         }
+        // every echo and reverb must die away: on for 1 second at full feedback and space, then 12 seconds later it must be silent
+        for fx: FX in [.hpfecho, .lpfecho, .crushecho, .bpfecho, .delay, .spiral, .spiralDown, .dub, .reverb, .reverbUp, .reverbDown, .shimmer, .echoout] {
+            let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+            let (x, _) = track(2, 124, 124, changeAt: 99, sr: 44100)
+            e.post(Event(kind: .knob, id: 3, a: 1)); e.post(Event(kind: .knob, id: 5, a: 1)); e.post(Event(kind: .knob, id: 4, a: 1))
+            e.post(Event(kind: .padOn, id: fx.rawValue))
+            var tail: Float = 0
+            for blk in 0..<(15 * 44100 / 512) {
+                if blk == 44100 / 512 { e.post(Event(kind: .padOff, id: fx.rawValue)) }
+                let pos = blk * 512
+                if pos + 512 <= x.count { x.withUnsafeBufferPointer { p in e.process(inL: p.baseAddress! + pos, inR: p.baseAddress! + pos, outL: oL, outR: oR, frames: 512) } }
+                else { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512) }
+                if blk > 14 * 44100 / 512 { for i in 0..<512 { tail = max(tail, abs(oL[i])) } }
+            }
+            expect(tail < 0.001, "\(fx.name) fades away after you let go (level after 13 s: \(tail))")
+        }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
