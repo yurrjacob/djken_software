@@ -5,6 +5,9 @@ import AVFoundation
 @main enum Main {
     static func main() {
         if CommandLine.arguments.contains("--selftest") { exit(SelfTest.run() ? 0 : 1) }
+        if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
+            MainActor.assumeIsolated { Snapshot.run(CommandLine.arguments[i + 1]) }; exit(0)
+        }
         RollboxApp.main()
     }
 }
@@ -17,6 +20,28 @@ struct RollboxApp: App {
                 .frame(minWidth: 1100, minHeight: 740).preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1280, height: 800)
+    }
+}
+
+// `ROLLBOX --snapshot DIR`: renders each page at a few window sizes to PNGs (used to check the design)
+enum Snapshot {
+    @MainActor static func run(_ dir: String) {
+        _ = NSApplication.shared
+        let m = Model()
+        m.bpmText = "124.0"; m.stateText = "LOCKED"; m.locked = true; m.beat = 1; m.padsOn[2] = true; m.padsOn[4] = true
+        m.midiDevices = ["LPD8 mk2"]; m.audioOK = true; m.audioText = "rekordbox → DDJ-FLX4"; m.hint = "HPF Echo: " + FX.hpfecho.help
+        for (w, h) in [(1280, 800), (1920, 1080), (1000, 640)] {
+            for t in Tab.allCases {
+                m.tab = t
+                let v = ContentView().environmentObject(m).environmentObject(m.updater).frame(width: CGFloat(w), height: CGFloat(h)).preferredColorScheme(.dark)
+                let r = ImageRenderer(content: v); r.scale = 1
+                if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: "\(dir)/\(t.rawValue)-\(w)x\(h).png"))
+                }
+            }
+        }
     }
 }
 
@@ -27,6 +52,16 @@ struct KnobDef { let name: String; let def: Double; let eng: Int? }
 let KNOBS = [KnobDef(name: "SOUND", def: 0.375, eng: nil), KnobDef(name: "PITCH", def: 0.5, eng: 1), KnobDef(name: "DRUMS", def: 0.8, eng: 0),
              KnobDef(name: "FILTER", def: 0.5, eng: 6), KnobDef(name: "FX LEVEL", def: 0.6, eng: 4), KnobDef(name: "TIME", def: 0.4, eng: 2),
              KnobDef(name: "FEEDBACK", def: 0.55, eng: 3), KnobDef(name: "SPACE", def: 0.5, eng: 5)]
+let KNOB_HELP = [
+    "Picks which drum the roll pads play: Kick, Snare, Clap or Hi-Hat.",
+    "Makes the drums higher or lower. 0 is normal.",
+    "How loud the drum rolls are.",
+    "A DJ filter on the whole mix. Turn left for muffled (no highs), right for thin (no bass). Middle is off.",
+    "How loud the effects are: echoes, reverb, horn, siren and so on.",
+    "How far apart the echo repeats are, in beats. 1/2 is the classic.",
+    "How many times the echo repeats before fading. Turn it up for long tails.",
+    "How big the reverb sounds. Higher means a bigger room and a longer tail.",
+]
 let COLORS = ["#9d5cff", "#ff6a1f", "#22d3ee", "#ff4fa3", "#3ddc97", "#ff4d5e", "#facc15", "#f2f2f4"]
 
 // Things a control can do. Stored as numbers: pads 0-7, knobs 100-107, tap 200, sounds 300-303.
@@ -51,7 +86,7 @@ enum Target {
     static let defaultKeys: [String: Int] = ["a": 0, "s": 1, "d": 2, "f": 3, "z": 4, "x": 5, "c": 6, "v": 7, "t": 200, "q": 300, "w": 301, "e": 302, "r": 303]
 }
 
-struct Setup: Codable { var name: String; var slots: [Int]; var knobs: [Double] }
+struct Setup: Codable { var name: String; var slots: [Int]; var knobs: [Double]; var rolls: [Int]? }
 
 enum Tab: String, CaseIterable { case play = "Play", mapping = "Mapping", settings = "Settings" }
 
@@ -67,6 +102,8 @@ final class Model: ObservableObject {
     @Published var padsOn = [Bool](repeating: false, count: 8)
     @Published var knobs: [Double]
     @Published var slots: [FX]
+    @Published var rolls: [FX]
+    @Published var hint = ""
     @Published var audioText = "Open rekordbox"
     @Published var audioOK = false
     @Published var audioSilent = false
@@ -101,6 +138,8 @@ final class Model: ObservableObject {
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
         slots = saved.count == 4 ? saved : [.hpfecho, .crushecho, .riser, .reverb]
+        let savedRolls = ((d.array(forKey: "rolls") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
+        rolls = savedRolls.count == 4 ? savedRolls : [.r2, .r4, .r8, .r16]
         midiMap = ((d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]).filter { $0.key.contains(":") } // drop the old format
         setups = (d.data(forKey: "setups").flatMap { try? JSONDecoder().decode([Setup].self, from: $0) }) ?? []
         setupName = d.string(forKey: "setup") ?? "Main"
@@ -114,7 +153,7 @@ final class Model: ObservableObject {
         midi.onClock = { [weak self] b in DispatchQueue.main.async { self?.lastClock = Date(); self?.clockOn = true; self?.send(Event(kind: .clock, a: b)) } }
         midi.onDevices = { [weak self] names in DispatchQueue.main.async { self?.midiDevices = names } }
         midi.start()
-        if setups.isEmpty { setups = [Setup(name: "Main", slots: slots.map(\.rawValue), knobs: knobs)] }
+        if setups.isEmpty { setups = [Setup(name: "Main", slots: slots.map(\.rawValue), knobs: knobs, rolls: rolls.map(\.rawValue))] }
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollAudio() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.refresh() })
         pollAudio()
@@ -167,7 +206,7 @@ final class Model: ObservableObject {
     func send(_ ev: Event) { engine?.post(ev) }
 
     // pads: 0-3 rolls, 4-7 effect slots
-    func fx(_ i: Int) -> FX { i < 4 ? [.r1, .r2, .r4, .r8][i] : slots[i - 4] }
+    func fx(_ i: Int) -> FX { i < 4 ? rolls[i] : slots[i - 4] }
     func on(_ i: Int, _ src: String) {
         let first = held[i].isEmpty; held[i].insert(src)
         if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true) }
@@ -176,9 +215,11 @@ final class Model: ObservableObject {
         guard held[i].remove(src) != nil, held[i].isEmpty else { return }
         send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false)
     }
-    func setSlot(_ s: Int, _ f: FX) {
-        for src in held[s + 4] { off(s + 4, src) }
-        slots[s] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots")
+    // pad i (0-7) gets a new sound: rolls on 1-4, effects on 5-8
+    func setPad(_ i: Int, _ f: FX) {
+        for src in held[i] { off(i, src) }
+        if i < 4 { rolls[i] = f; UserDefaults.standard.set(rolls.map(\.rawValue), forKey: "rolls") }
+        else { slots[i - 4] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots") }
     }
     func setKnob(_ i: Int, _ v: Double) {
         knobs[i] = min(1, max(0, v)); sendKnob(i)
@@ -261,13 +302,14 @@ final class Model: ObservableObject {
     // saved setups: the effect pads and knob positions
     func loadSetup(_ name: String) {
         guard let st = setups.first(where: { $0.name == name }) else { return }
-        for i in 4..<8 { for src in held[i] { off(i, src) } }
+        for i in 0..<8 { for src in held[i] { off(i, src) } }
         let sl = st.slots.compactMap { FX(rawValue: $0) }; if sl.count == 4 { slots = sl; UserDefaults.standard.set(st.slots, forKey: "slots") }
+        let rl = (st.rolls ?? []).compactMap { FX(rawValue: $0) }; if rl.count == 4 { rolls = rl; UserDefaults.standard.set(st.rolls, forKey: "rolls") }
         if st.knobs.count == 8 { for i in 0..<8 { setKnob(i, st.knobs[i]) } }
         setupName = name
     }
     func saveSetup() {
-        let cur = Setup(name: setupName, slots: slots.map(\.rawValue), knobs: knobs)
+        let cur = Setup(name: setupName, slots: slots.map(\.rawValue), knobs: knobs, rolls: rolls.map(\.rawValue))
         if let i = setups.firstIndex(where: { $0.name == setupName }) { setups[i] = cur } else { setups.append(cur) }
     }
     func saveSetupAs() {
@@ -333,29 +375,85 @@ final class Model: ObservableObject {
 // MARK: - Shell
 
 let BG = Color(hex: "#0b0a10"), CARD = Color(hex: "#14121b"), CARD2 = Color(hex: "#1c1925"), LINE = Color(hex: "#2a2635"), OK = Color(hex: "#3ddc97"), BAD = Color(hex: "#ff4d5e")
+let DIM = Color.white.opacity(0.5), FAINT = Color.white.opacity(0.3)
 let PERMISSION_URL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!
+let CANVAS = CGSize(width: 1280, height: 800)
 
+// Everything is laid out on a fixed 1280x800 canvas, then scaled to fit the window,
+// so it looks the same in a small window and in full screen.
 struct ContentView: View {
     @EnvironmentObject var m: Model
     @EnvironmentObject var u: Updater
     var body: some View {
-        ZStack {
-            BG.ignoresSafeArea()
-            VStack(spacing: 0) {
-                if u.available != nil { UpdateBar() }
-                Header().padding(.horizontal, 32).padding(.top, 22)
-                Group {
-                    switch m.tab {
-                    case .play: VStack { Spacer(); Unit(); Spacer() }
-                    case .mapping: MappingView().padding(.top, 24)
-                    case .settings: SettingsView().padding(.top, 24)
-                    }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                Footer().padding(.bottom, 20)
-            }
+        GeometryReader { g in
+            let sc = min(g.size.width / CANVAS.width, g.size.height / CANVAS.height)
+            Page().frame(width: CANVAS.width, height: CANVAS.height)
+                .scaleEffect(sc).frame(width: g.size.width, height: g.size.height)
         }
+        .background(BG.ignoresSafeArea())
         .tint(m.accent)
     }
+}
+
+struct Page: View {
+    @EnvironmentObject var m: Model
+    @EnvironmentObject var u: Updater
+    var body: some View {
+        VStack(spacing: 0) {
+            if u.available != nil { UpdateBar() }
+            TopBar().padding(.horizontal, 40).frame(height: 76)
+            Group {
+                switch m.tab {
+                case .play: PlayPage()
+                case .mapping: MappingPage()
+                case .settings: SettingsPage()
+                }
+            }
+            .padding(.horizontal, 40).padding(.bottom, 32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+    }
+}
+
+// a rounded panel with a title and an optional ? button
+struct Card<Content: View>: View {
+    let title: String; let help: String?; let content: Content
+    init(_ title: String, help: String? = nil, @ViewBuilder content: () -> Content) { self.title = title; self.help = help; self.content = content() }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
+                Text(title).font(.system(size: 12, weight: .semibold)).tracking(1.8).foregroundStyle(DIM)
+                if let help { HelpDot(help) }
+            }
+            content
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 24).fill(CARD))
+        .overlay(RoundedRectangle(cornerRadius: 24).stroke(LINE))
+    }
+}
+
+// the ? button: click for an explanation, hover to show it in the help line
+struct HelpDot: View {
+    @EnvironmentObject var m: Model
+    let text: String
+    @State private var open = false
+    init(_ t: String) { text = t }
+    var body: some View {
+        Button { open.toggle() } label: {
+            Text("?").font(.system(size: 11, weight: .bold)).foregroundStyle(DIM)
+                .frame(width: 18, height: 18).background(Circle().fill(CARD2)).overlay(Circle().stroke(LINE))
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true).frame(width: 260, alignment: .leading).padding(16)
+        }
+        .onHover { if $0 { m.hint = text } }
+    }
+}
+extension View {
+    func explains(_ text: String, _ m: Model) -> some View { onHover { if $0 { m.hint = text } } }
 }
 
 struct UpdateBar: View {
@@ -364,127 +462,175 @@ struct UpdateBar: View {
     var body: some View {
         HStack(spacing: 14) {
             Text(u.busy ? u.status : "A new version of ROLLBOX is ready.").font(.system(size: 13, weight: .medium))
-            if !u.busy { Chip("Update now", fill: m.accent, text: Color(hex: m.accentHex).isLight ? .black : .white) { u.install() } }
+            if !u.busy { Pill("Update now", fill: m.accent, text: Color(hex: m.accentHex).isLight ? .black : .white) { u.install() } }
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 10).background(m.accent.opacity(0.18))
+        .frame(maxWidth: .infinity).frame(height: 48).background(m.accent.opacity(0.18))
     }
 }
 
-struct Header: View {
+struct TopBar: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        ZStack {
-            HStack(spacing: 28) {
-                Text("ROLLBOX").font(.system(size: 13, weight: .bold)).tracking(4)
-                HStack(spacing: 4) {
-                    ForEach(Tab.allCases, id: \.self) { t in
-                        Button { m.tab = t } label: {
-                            Text(t.rawValue).font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(m.tab == t ? Color.white : Color.white.opacity(0.45))
-                                .padding(.horizontal, 14).frame(height: 32)
-                                .background(Capsule().fill(m.tab == t ? CARD2 : Color.clear))
-                                .overlay(Capsule().stroke(m.tab == t ? LINE : Color.clear))
-                        }.buttonStyle(.plain)
-                    }
-                }
-                Menu {
-                    ForEach(m.setups, id: \.name) { st in
-                        Button { m.loadSetup(st.name) } label: { Text(st.name == m.setupName ? "✓ " + st.name : "    " + st.name) }
-                    }
-                    Divider()
-                    Button("Save changes to “\(m.setupName)”") { m.saveSetup() }
-                    Button("Save as new setup…") { m.saveSetupAs() }
-                    if m.setups.count > 1 { Button("Delete “\(m.setupName)”") { m.deleteSetup() } }
-                } label: {
-                    Text("Setup: \(m.setupName)").font(.system(size: 12, weight: .semibold))
-                }
-                .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
-                .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                Spacer()
-                if m.tapMode { Chip("AUTO BPM") { m.send(Event(kind: .auto)) } }
-                Chip(m.demoOn ? "■ Stop test beat" : "▶ Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil) { m.toggleDemo() }
-                Chip(m.recording ? "● REC" : "REC", fill: m.recording ? BAD : nil) { m.toggleRec() }
+        HStack(spacing: 32) {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 6).fill(m.accent).frame(width: 18, height: 18)
+                Text("ROLLBOX").font(.system(size: 14, weight: .bold)).tracking(4)
             }
-            VStack(spacing: 6) {
-                Text(m.bpmText).font(.system(size: 52, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(m.bpmText == "···" ? Color.white.opacity(0.25) : .white)
-                HStack(spacing: 10) {
-                    Text(m.stateText).font(.system(size: 11, weight: .semibold)).tracking(2)
-                    HStack(spacing: 6) { ForEach(0..<4, id: \.self) { i in Circle().fill(i == m.beat ? m.accent : Color.white.opacity(0.15)).frame(width: 6, height: 6) } }
-                }.foregroundStyle(m.locked ? OK : Color.white.opacity(0.45))
+            HStack(spacing: 6) {
+                ForEach(Tab.allCases, id: \.self) { t in
+                    Button { m.tab = t } label: {
+                        Text(t.rawValue).font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(m.tab == t ? Color.white : DIM)
+                            .padding(.horizontal, 18).frame(height: 36)
+                            .background(Capsule().fill(m.tab == t ? CARD2 : Color.clear))
+                            .overlay(Capsule().stroke(m.tab == t ? LINE : Color.clear))
+                    }.buttonStyle(.plain)
+                }
             }
-            .contentShape(Rectangle()).onTapGesture { m.tap() }.help("Click to tap the tempo")
+            Spacer()
+            Menu {
+                ForEach(m.setups, id: \.name) { st in
+                    Button { m.loadSetup(st.name) } label: { Text(st.name == m.setupName ? "✓ " + st.name : "    " + st.name) }
+                }
+                Divider()
+                Button("Save changes to “\(m.setupName)”") { m.saveSetup() }
+                Button("Save as new setup…") { m.saveSetupAs() }
+                if m.setups.count > 1 { Button("Delete “\(m.setupName)”") { m.deleteSetup() } }
+            } label: {
+                Text("Setup: \(m.setupName)").font(.system(size: 13, weight: .semibold))
+            }
+            .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 16).frame(height: 36)
+            .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+            .explains("Setups save your pad choices and knob positions, so you can switch between them, e.g. one for house and one for hip-hop.", m)
+            Pill(m.recording ? "● Recording" : "Record", fill: m.recording ? BAD : nil) { m.toggleRec() }
+                .explains("Records everything you hear, effects included, to Music › ROLLBOX.", m)
         }
     }
 }
 
-struct Chip: View {
-    let title: String, fill: Color?, text: Color, action: () -> Void
-    init(_ t: String, fill: Color? = nil, text: Color = .white, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.action = action }
+struct Pill: View {
+    let title: String, fill: Color?, text: Color, height: CGFloat, action: () -> Void
+    init(_ t: String, fill: Color? = nil, text: Color = .white, height: CGFloat = 36, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.height = height; self.action = action }
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12, weight: .semibold)).tracking(0.5).foregroundStyle(text).padding(.horizontal, 16).frame(height: 34)
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(text).padding(.horizontal, 18).frame(height: height)
                 .background(Capsule().fill(fill ?? CARD2)).overlay(Capsule().stroke(LINE))
         }.buttonStyle(.plain)
     }
 }
 
-struct Footer: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-        let lpd = m.midiDevices.first { $0.lowercased().contains("lpd") }
-        HStack(spacing: 28) {
-            Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8" : m.midiDevices.first ?? "No controller (keyboard and mouse still work)")
-            Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox yet" : m.audioText)
-            if m.audioSilent { Button("Allow audio") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link) }
-            if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(.white.opacity(0.7)) }
-        }.font(.system(size: 12))
-    }
-}
-struct Status: View {
-    let ok: Bool, text: String
-    var body: some View {
-        HStack(spacing: 8) { Circle().fill(ok ? OK : BAD).frame(width: 7, height: 7); Text(text).foregroundStyle(.white.opacity(0.5)) }
-    }
-}
-
 // MARK: - Play
 
-struct Unit: View {
+struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        HStack(alignment: .top, spacing: 40) {
-            VStack(alignment: .leading, spacing: 14) {
-                Label2("EFFECTS")
-                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
-                HStack {
-                    Label2("DRUM ROLLS"); Spacer()
-                    HStack(spacing: 6) {
-                        ForEach(0..<4, id: \.self) { s in
-                            Button { m.pickSound(s) } label: {
-                                Text(SOUND_NAMES[s].uppercased()).font(.system(size: 11, weight: .bold)).tracking(1).padding(.horizontal, 11).padding(.vertical, 5)
-                                    .foregroundStyle(m.sound == s ? Color.black : Color.white.opacity(0.5))
-                                    .background(Capsule().fill(m.sound == s ? Color.white : Color.clear)).overlay(Capsule().stroke(LINE))
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }.padding(.top, 10)
-                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
-            }.frame(width: 538)
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(84), spacing: 10), count: 4), spacing: 16) {
-                ForEach(0..<8, id: \.self) { KnobView(i: $0) }
-            }.padding(.top, 26)
+        VStack(spacing: 24) {
+            HStack(spacing: 24) {
+                TempoCard().frame(width: 430)
+                DrumCard()
+                ConnectionsCard().frame(width: 340)
+            }.frame(height: 170)
+            HStack(spacing: 24) {
+                PadsCard()
+                KnobsCard().frame(width: 390)
+            }
+            HintBar()
         }
-        .padding(32)
-        .background(RoundedRectangle(cornerRadius: 28).fill(CARD))
-        .overlay(RoundedRectangle(cornerRadius: 28).stroke(LINE))
-        .shadow(color: .black.opacity(0.5), radius: 40, y: 30)
     }
 }
 
-struct Label2: View {
-    let t: String; init(_ t: String) { self.t = t }
-    var body: some View { Text(t).font(.system(size: 11, weight: .semibold)).tracking(2).foregroundStyle(Color.white.opacity(0.45)) }
+struct TempoCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("TEMPO", help: "ROLLBOX listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong, TAP along to the beat, or press ÷2 or ×2.") {
+            HStack(alignment: .center, spacing: 22) {
+                Text(m.bpmText).font(.system(size: 54, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(m.bpmText == "···" ? FAINT : .white).frame(width: 170, alignment: .leading)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Circle().fill(m.locked ? OK : Color.orange).frame(width: 8, height: 8)
+                        Text(m.stateText).font(.system(size: 12, weight: .semibold)).tracking(1.5).foregroundStyle(m.locked ? OK : DIM)
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 3).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 22, height: 8) }
+                    }
+                    HStack(spacing: 6) {
+                        Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
+                        Pill("÷2", height: 30) { m.send(Event(kind: .scale, a: 0.5)) }.explains("Halves the BPM, if it reads double.", m)
+                        Pill("×2", height: 30) { m.send(Event(kind: .scale, a: 2)) }.explains("Doubles the BPM, if it reads half.", m)
+                        if m.tapMode { Pill("AUTO", height: 30) { m.send(Event(kind: .auto)) }.explains("Go back to finding the BPM by itself.", m) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DrumCard: View {
+    @EnvironmentObject var m: Model
+    let icons = ["circle.fill", "circle.circle", "hands.clap.fill", "circle.dotted"]
+    var body: some View {
+        Card("DRUM SOUND", help: "Picks which drum the roll pads play. Also on knob K1, or the Q W E R keys.") {
+            HStack(spacing: 10) {
+                ForEach(0..<4, id: \.self) { s in
+                    let sel = m.sound == s
+                    Button { m.pickSound(s) } label: {
+                        VStack(spacing: 8) {
+                            Image(systemName: icons[s]).font(.system(size: 18))
+                            Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                        .frame(maxWidth: .infinity).frame(height: 72)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(sel ? m.accent : CARD2))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(sel ? m.accent : LINE))
+                    }.buttonStyle(.plain)
+                    .explains("Roll pads will play the \(SOUND_NAMES[s].lowercased()).", m)
+                }
+            }
+        }
+    }
+}
+
+struct ConnectionsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        let lpd = m.midiDevices.first { Device.of($0) == .lpd }
+        Card("CONNECTIONS", help: "Green means it's working. No controller? You can still click the pads and use the keyboard. Test beat plays a built-in loop so you can try everything without rekordbox.") {
+            VStack(alignment: .leading, spacing: 10) {
+                Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8 connected" : m.midiDevices.first ?? "No controller (mouse and keys work)")
+                HStack(spacing: 8) {
+                    Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : m.audioText)
+                    if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link).font(.system(size: 13)) }
+                }
+                Pill(m.demoOn ? "■  Stop test beat" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
+                    .explains("Plays a built-in house beat through your Mac's speakers so you can try every pad and knob.", m)
+            }
+        }
+    }
+}
+
+struct PadsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("PADS", help: "Hold a pad to play it, let go to stop. Top row: effects. Bottom row: drum rolls using the drum sound you picked. Click ⌄ on any pad to change what it does. Pads match the LPD8: 5 to 8 on top, 1 to 4 below.") {
+            VStack(alignment: .leading, spacing: 12) {
+                RowLabel("EFFECTS", "hold to play")
+                HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
+                RowLabel("DRUM ROLLS", "hold to play").padding(.top, 10)
+                HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
+            }
+        }
+    }
+}
+struct RowLabel: View {
+    let a: String, b: String
+    init(_ a: String, _ b: String) { self.a = a; self.b = b }
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(a).font(.system(size: 11, weight: .semibold)).tracking(1.5).foregroundStyle(DIM)
+            Text(b).font(.system(size: 11)).foregroundStyle(FAINT)
+        }
+    }
 }
 
 struct PadView: View {
@@ -492,34 +638,51 @@ struct PadView: View {
     let i: Int
     @State private var pressed = false
     var body: some View {
-        let on = m.padsOn[i], txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
-        ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: 18)
-                .fill(on ? AnyShapeStyle(LinearGradient(colors: [m.accent.mix(.white, 0.22), m.accent.mix(.black, 0.18)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                         : AnyShapeStyle(CARD2))
-                .overlay(RoundedRectangle(cornerRadius: 18).stroke(on ? m.accent.mix(.white, 0.35) : LINE))
-                .shadow(color: on ? m.accent.opacity(0.45) : .clear, radius: 20)
-            VStack(alignment: .leading) {
-                Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.65 : 0.3)
+        let on = m.padsOn[i], f = m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Image(systemName: f.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(on ? txt : m.accent)
                 Spacer()
-                Text(m.fx(i).name).font(.system(size: 15, weight: .semibold))
-            }.foregroundStyle(on ? txt : .white).padding(14)
-            if i >= 4 {
+                Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.7 : 0.35)
                 Menu {
-                    ForEach(FX.groups, id: \.0) { g in
-                        Section(g.0) { ForEach(g.1, id: \.self) { f in Button(f.name) { m.setSlot(i - 4, f) } } }
+                    if i < 4 {
+                        ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
+                    } else {
+                        ForEach(FX.groups, id: \.0) { g in Section(g.0) { ForEach(g.1, id: \.self) { c in Button(c.name) { m.setPad(i, c) } } } }
                     }
-                } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(on ? txt : .white.opacity(0.5))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(12)
+                } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
             }
+            Spacer()
+            Text(f.name).font(.system(size: 16, weight: .semibold))
         }
-        .frame(width: 124, height: 124)
+        .foregroundStyle(on ? txt : .white)
+        .padding(16)
+        .frame(maxWidth: .infinity).frame(height: 124)
+        .background(
+            RoundedRectangle(cornerRadius: 18)
+                .fill(on ? AnyShapeStyle(LinearGradient(colors: [m.accent.mix(.white, 0.2), m.accent.mix(.black, 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                         : AnyShapeStyle(CARD2))
+        )
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(on ? m.accent.mix(.white, 0.35) : LINE))
+        .shadow(color: on ? m.accent.opacity(0.5) : .clear, radius: 18)
         .scaleEffect(on ? 0.97 : 1).animation(.easeOut(duration: 0.06), value: on)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { _ in if !pressed { pressed = true; m.on(i, "mouse") } }
             .onEnded { _ in pressed = false; m.off(i, "mouse") })
+        .explains("\(f.name): \(f.help)", m)
+    }
+}
+
+struct KnobsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("KNOBS", help: "These match the 8 knobs on the LPD8 (K1 to K4 on top). Drag a knob up or down with the mouse, double-click to reset it. Hover any knob to see what it does.") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 22) {
+                ForEach(0..<8, id: \.self) { KnobView(i: $0) }
+            }
+        }
     }
 }
 
@@ -529,88 +692,119 @@ struct KnobView: View {
     @State private var start: Double? = nil
     var body: some View {
         let v = m.knobs[i]
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             ZStack {
-                Circle().trim(from: 0, to: 0.75).stroke(Color(hex: "#2c2838"), style: StrokeStyle(lineWidth: 5, lineCap: .round)).rotationEffect(.degrees(135))
-                Circle().trim(from: 0, to: 0.75 * v).stroke(m.accent, style: StrokeStyle(lineWidth: 5, lineCap: .round)).rotationEffect(.degrees(135))
+                Circle().trim(from: 0, to: 0.75).stroke(Color.white.opacity(0.1), style: StrokeStyle(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(135))
+                Circle().trim(from: 0, to: 0.75 * v).stroke(m.accent, style: StrokeStyle(lineWidth: 6, lineCap: .round)).rotationEffect(.degrees(135))
                 Text(m.knobText(i)).font(.system(size: 12, weight: .semibold)).monospacedDigit()
             }
-            .frame(width: 52, height: 52)
-            Text("K\(i + 1) \(KNOBS[i].name)").font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+            .frame(width: 56, height: 56)
+            .contentShape(Circle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { g in if start == nil { start = v }; m.setKnob(i, start! - g.translation.height / 180) }
+                .onEnded { _ in start = nil })
+            .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
+            HStack(spacing: 5) {
+                Text(KNOBS[i].name).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(DIM).lineLimit(1).fixedSize()
+                HelpDot(KNOB_HELP[i]).scaleEffect(0.85)
+            }
+            Text("K\(i + 1)").font(.system(size: 10, weight: .medium)).foregroundStyle(FAINT)
         }
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { g in if start == nil { start = v }; m.setKnob(i, start! - g.translation.height / 180) }
-            .onEnded { _ in start = nil })
-        .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
+        .frame(maxWidth: .infinity)
+        .explains("K\(i + 1) \(KNOBS[i].name.capitalized): \(KNOB_HELP[i])", m)
+    }
+}
+
+struct HintBar: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "info.circle").foregroundStyle(m.accent)
+            Text(m.hint.isEmpty ? "Point at anything to see what it does. Hold a pad to play it." : m.hint)
+                .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+            Spacer()
+            if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(DIM) }
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 20).frame(height: 44)
+        .background(RoundedRectangle(cornerRadius: 14).fill(CARD))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(LINE))
+    }
+}
+
+struct Status: View {
+    let ok: Bool, text: String
+    var body: some View {
+        HStack(spacing: 10) { Circle().fill(ok ? OK : BAD).frame(width: 8, height: 8); Text(text).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)).lineLimit(1) }
     }
 }
 
 // MARK: - Mapping
 
-struct MappingView: View {
+struct MappingPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         HStack(alignment: .top, spacing: 24) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Controls").font(.system(size: 18, weight: .semibold)); Spacer()
-                    Chip("Reset to LPD8 defaults") { m.resetMappings() }
-                }.padding(.bottom, 6)
-                Text("Click a box, then hit a pad, turn a knob or press a key. Esc cancels.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.5)).padding(.bottom, 14)
-                HStack { col("CONTROL", 110); col("WHAT IT DOES", 150); col("CONTROLLER", 220); col("KEYBOARD", 100); Spacer() }.padding(.horizontal, 14).padding(.bottom, 6)
-                ScrollView {
-                    VStack(spacing: 6) { ForEach(Target.all, id: \.self) { MapRow(t: $0) } }
-                }
-            }
-            .padding(24).frame(width: 690).background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Test your controller").font(.system(size: 18, weight: .semibold))
-                Text(m.midiDevices.isEmpty ? "No MIDI controller plugged in. Everything still works with the mouse and keyboard, and Test beat lets you hear it." : "Connected: " + m.midiDevices.joined(separator: ", "))
-                    .font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
-                if m.flxPads {
-                    Text("Want the FLX4's pads to play ROLLBOX? In rekordbox, put a deck's pads in SAMPLER mode with empty sampler slots. Then click a Controller box here and hit the FLX4 pad.")
-                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
-                        .padding(12).background(RoundedRectangle(cornerRadius: 12).fill(m.accent.opacity(0.15)))
-                }
-                Label2("INCOMING").padding(.top, 6)
-                VStack(alignment: .leading, spacing: 6) {
-                    if m.midiLog.isEmpty { Text("Hit a pad or turn a knob…").foregroundStyle(.white.opacity(0.35)) }
-                    ForEach(Array(m.midiLog.enumerated()), id: \.offset) { i, s in
-                        Text(s).font(.system(size: 13, design: .monospaced)).foregroundStyle(i == 0 ? m.accent : .white.opacity(0.6))
+            Card("WHICH BUTTON DOES WHAT", help: "To change a control: click its box under Controller or Keyboard, then hit the pad, turn the knob or press the key you want. Esc cancels. ✕ clears it.") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Click a box, then hit a pad, turn a knob or press a key.").font(.system(size: 13)).foregroundStyle(DIM)
+                        Spacer()
+                        Pill("Reset to LPD8 defaults", height: 30) { m.resetMappings() }
+                    }
+                    HStack(spacing: 0) { col("CONTROL", 120); col("WHAT IT DOES", 170); col("CONTROLLER", 230); col("KEYBOARD", 110) }.padding(.horizontal, 16).padding(.top, 8)
+                    ScrollView {
+                        VStack(spacing: 8) { ForEach(Target.all, id: \.self) { MapRow(t: $0) } }
                     }
                 }
-                Spacer()
             }
-            .padding(24).frame(width: 320).frame(maxHeight: .infinity).background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
+            .frame(width: 760)
+            Card("TEST YOUR CONTROLLER", help: "Shows every message your controller sends. If you hit a pad and nothing shows up here, the controller isn't connected.") {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(m.midiDevices.isEmpty ? "No MIDI controller plugged in. The mouse and keyboard still work, and Test beat on the Play page lets you hear everything." : "Connected: " + m.midiDevices.joined(separator: ", "))
+                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.65)).fixedSize(horizontal: false, vertical: true)
+                    if m.flxPads {
+                        Text("To play ROLLBOX from the FLX4's pads: in rekordbox, put a deck's pads in SAMPLER mode with empty slots. Then click a Controller box on the left and hit the FLX4 pad.")
+                            .font(.system(size: 13)).foregroundStyle(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+                            .padding(14).background(RoundedRectangle(cornerRadius: 12).fill(m.accent.opacity(0.15)))
+                    }
+                    RowLabel("INCOMING", "live")
+                    VStack(alignment: .leading, spacing: 8) {
+                        if m.midiLog.isEmpty { Text("Hit a pad or turn a knob…").font(.system(size: 13)).foregroundStyle(FAINT) }
+                        ForEach(Array(m.midiLog.enumerated()), id: \.offset) { i, s in
+                            Text(s).font(.system(size: 13, design: .monospaced)).foregroundStyle(i == 0 ? m.accent : .white.opacity(0.55)).lineLimit(1)
+                        }
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 32).padding(.bottom, 16)
     }
-    func col(_ s: String, _ w: CGFloat) -> some View { Label2(s).frame(width: w, alignment: .leading) }
+    func col(_ s: String, _ w: CGFloat) -> some View { Text(s).font(.system(size: 11, weight: .semibold)).tracking(1.5).foregroundStyle(DIM).frame(width: w, alignment: .leading) }
 }
 
 struct MapRow: View {
     @EnvironmentObject var m: Model
     let t: Int
     var body: some View {
-        HStack {
-            Text(Target.name(t)).font(.system(size: 13, weight: .semibold)).frame(width: 110, alignment: .leading)
-            Text(Target.does(t, m)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).frame(width: 150, alignment: .leading)
-            cell(midi: true).frame(width: 220, alignment: .leading)
-            cell(midi: false).frame(width: 100, alignment: .leading).opacity((100..<108).contains(t) ? 0 : 1)
+        HStack(spacing: 0) {
+            Text(Target.name(t)).font(.system(size: 13, weight: .semibold)).frame(width: 120, alignment: .leading)
+            Text(Target.does(t, m)).font(.system(size: 13)).foregroundStyle(DIM).lineLimit(1).frame(width: 170, alignment: .leading)
+            cell(midi: true).frame(width: 230, alignment: .leading)
+            cell(midi: false).frame(width: 110, alignment: .leading).opacity((100..<108).contains(t) ? 0 : 1)
             Spacer()
-            Button { m.clearMapping(t) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.35)) }
+            Button { m.clearMapping(t) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(FAINT) }
                 .buttonStyle(.plain).help("Clear")
         }
-        .padding(.horizontal, 14).frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 10).fill(CARD2.opacity(0.6)))
+        .padding(.horizontal, 16).frame(height: 44)
+        .background(RoundedRectangle(cornerRadius: 12).fill(CARD2.opacity(0.7)))
     }
     func cell(midi: Bool) -> some View {
         let active = m.learnTarget == t && m.learnMidi == midi
         let label = active ? (midi ? "Hit a control…" : "Press a key…") : midi ? m.midiLabel(t) : m.keyLabel(t)
         return Button { m.learn(t, midi: midi) } label: {
             Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail).padding(.horizontal, 12).frame(height: 28)
-                .foregroundStyle(active ? Color.white : label == "Not set" ? Color.white.opacity(0.3) : Color.white)
+                .frame(maxWidth: midi ? 214 : 96, alignment: .leading)
+                .foregroundStyle(active ? Color.white : label == "Not set" ? FAINT : Color.white)
                 .background(Capsule().fill(active ? m.accent.opacity(0.35) : BG))
                 .overlay(Capsule().stroke(active ? m.accent : LINE))
         }.buttonStyle(.plain)
@@ -619,54 +813,44 @@ struct MapRow: View {
 
 // MARK: - Settings
 
-struct SettingsView: View {
+struct SettingsPage: View {
     @EnvironmentObject var m: Model
     @EnvironmentObject var u: Updater
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            section("Look") {
-                row("Color") {
-                    HStack(spacing: 10) {
-                        ForEach(COLORS, id: \.self) { c in
-                            Circle().fill(Color(hex: c)).frame(width: 26, height: 26)
-                                .overlay(Circle().stroke(Color.white, lineWidth: m.accentHex == c ? 2 : 0).padding(-3))
-                                .onTapGesture { m.accentHex = c }
+        HStack(alignment: .top, spacing: 24) {
+            VStack(spacing: 24) {
+                Card("LOOK") {
+                    row("Color") {
+                        HStack(spacing: 12) {
+                            ForEach(COLORS, id: \.self) { c in
+                                Circle().fill(Color(hex: c)).frame(width: 28, height: 28)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: m.accentHex == c ? 2 : 0).padding(-4))
+                                    .onTapGesture { m.accentHex = c }
+                            }
+                            ColorPicker("", selection: Binding(get: { m.accent }, set: { m.accentHex = $0.hex }), supportsOpacity: false).labelsHidden()
                         }
-                        ColorPicker("", selection: Binding(get: { m.accent }, set: { m.accentHex = $0.hex }), supportsOpacity: false).labelsHidden()
                     }
+                }.frame(height: 150)
+                Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
+                    row("Version") { Text(u.versionText).monospacedDigit() }
+                    row("") { HStack(spacing: 10) { Pill("Check now", height: 32) { u.check() }; if u.available != nil { Pill("Update now", fill: m.accent, height: 32) { u.install() } } } }
+                    Text(u.status).font(.system(size: 13)).foregroundStyle(DIM).padding(.leading, 130)
                 }
             }
-            section("Sound") {
+            Card("SOUND") {
                 row("Volume") { Slider(value: $m.volume, in: 0...1.5) }
+                note("Overall level of everything ROLLBOX plays.")
                 row("Drum timing") { Slider(value: $m.timing, in: -40...40) }
-                hint("Move drum timing if rolls land early or late.")
-                row("Tempo") { HStack { Chip("÷2") { m.send(Event(kind: .scale, a: 0.5)) }; Chip("×2") { m.send(Event(kind: .scale, a: 2)) }; Chip("Auto BPM") { m.send(Event(kind: .auto)) } } }
-                row("Permission") { Chip("Open audio permission") { NSWorkspace.shared.open(PERMISSION_URL) } }
-                hint("If ROLLBOX can't hear rekordbox, switch ROLLBOX on under Screen & System Audio Recording.")
-            }
-            section("Updates") {
-                row("Version") {
-                    HStack(spacing: 12) {
-                        Text(u.versionText).monospacedDigit()
-                        Chip("Check now") { u.check() }
-                        if u.available != nil { Chip("Update now", fill: m.accent) { u.install() } }
-                        Text(u.status).foregroundStyle(.white.opacity(0.5))
-                    }
-                }
-                hint("ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top: one click updates it.")
+                note("If drum rolls land a little early or late, slide this until they sit on the beat.")
+                row("Audio access") { Pill("Open permission settings", height: 32) { NSWorkspace.shared.open(PERMISSION_URL) } }
+                note("If ROLLBOX can't hear rekordbox, switch ROLLBOX on under Screen & System Audio Recording.")
             }
         }
-        .padding(28).frame(width: 640, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
-        .frame(maxHeight: .infinity, alignment: .top)
-    }
-    func section<V: View>(_ t: String, @ViewBuilder _ v: () -> V) -> some View {
-        VStack(alignment: .leading, spacing: 12) { Label2(t.uppercased()); v() }
     }
     func row<V: View>(_ label: String, @ViewBuilder _ v: () -> V) -> some View {
-        HStack { Text(label).foregroundStyle(.white.opacity(0.55)).frame(width: 110, alignment: .leading); v() }.font(.system(size: 13))
+        HStack(spacing: 0) { Text(label).foregroundStyle(DIM).frame(width: 130, alignment: .leading); v() }.font(.system(size: 14))
     }
-    func hint(_ s: String) -> some View { Text(s).font(.system(size: 12)).foregroundStyle(.white.opacity(0.4)).padding(.leading, 110) }
+    func note(_ s: String) -> some View { Text(s).font(.system(size: 12)).foregroundStyle(FAINT).padding(.leading, 130).padding(.bottom, 6) }
 }
 
 // MARK: - Color helpers

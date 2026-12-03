@@ -10,6 +10,12 @@ jobs:
         run: swift build -c release --arch arm64 --arch x86_64
       - name: Self-test
         run: .build/apple/Products/Release/ROLLBOX --selftest
+      - name: Screenshots
+        continue-on-error: true
+        run: mkdir -p shots && .build/apple/Products/Release/ROLLBOX --snapshot "$PWD/shots" && ls shots
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with: { name: screenshots, path: shots }
       - name: Make the app
         run: |
           APP=ROLLBOX.app

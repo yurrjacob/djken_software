@@ -175,20 +175,73 @@ func synthDrum(_ name: Int, sr: Float) -> [Float] {
 enum FX: Int, CaseIterable {
     case r1, r2, r4, r8, r16, hpfecho, lpfecho, crushecho, riser, noise, trem, pitch, delay, spiral, dub, reverb, shimmer
     case horn, siren, laser, rewind, brake // new ones go at the end so saved layouts keep working
+    case r32
     var name: String {
         ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "White Noise", "Noise",
-         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake"][rawValue]
+         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake", "Roll 1/32"][rawValue]
     }
-    var rollBeats: Double? { [4, 2, 1, 0.5, 0.25][safe: rawValue] }
-    // the effect-pad menu, in groups
+    var rollBeats: Double? {
+        switch self { case .r1: return 4; case .r2: return 2; case .r4: return 1; case .r8: return 0.5; case .r16: return 0.25; case .r32: return 0.125; default: return nil }
+    }
+    static let rollChoices: [FX] = [.r1, .r2, .r4, .r8, .r16, .r32]
+    // the effect-pad menu, in groups (rolls have their own row)
     static let groups: [(String, [FX])] = [
         ("Echo and space", [.hpfecho, .lpfecho, .crushecho, .delay, .dub, .spiral, .reverb, .shimmer]),
-        ("Build and texture", [.riser, .noise, .trem, .pitch, .r16]),
+        ("Build and texture", [.riser, .noise, .trem, .pitch]),
         ("DJ sounds", [.horn, .siren, .laser]),
         ("Track tricks", [.rewind, .brake]),
     ]
 }
 extension Array { subscript(safe i: Int) -> Element? { i >= 0 && i < count ? self[i] : nil } }
+
+extension FX {
+    // one line for beginners, shown on hover and behind the ? buttons
+    var help: String {
+        switch self {
+        case .r1: return "Hold: plays the drum once every bar (4 beats)."
+        case .r2: return "Hold: plays the drum every 2 beats."
+        case .r4: return "Hold: plays the drum on every beat."
+        case .r8: return "Hold: plays the drum twice per beat. The classic build-up roll."
+        case .r16: return "Hold: plays the drum 4 times per beat. Fast, tense roll."
+        case .r32: return "Hold: plays the drum 8 times per beat. A buzz-roll right before a drop."
+        case .hpfecho: return "Echoes the music. Each repeat gets thinner. Let go and the echo fades out on its own."
+        case .lpfecho: return "Echoes the music. Each repeat gets darker and more muffled."
+        case .crushecho: return "Echoes the music with a gritty, lo-fi, crunchy sound."
+        case .delay: return "A clean echo in time with the beat."
+        case .dub: return "A warm, dark, reggae-style echo that keeps going."
+        case .spiral: return "An echo that speeds up and rises in pitch the longer you hold it."
+        case .reverb: return "Makes the music sound like it is in a huge room. Great for a break."
+        case .shimmer: return "A bright, dreamy reverb that floats an octave up."
+        case .riser: return "Hold to build tension: noise rises and the bass fades out. Let go right on the drop."
+        case .noise: return "Adds a burst of white noise while held."
+        case .trem: return "Chops the volume up and down in time with the beat."
+        case .pitch: return "Hold while rolling: the drum rolls rise in pitch, like a build-up."
+        case .horn: return "One air horn blast per hit."
+        case .siren: return "A siren that rises and falls in time while held."
+        case .laser: return "A laser zap per hit."
+        case .rewind: return "Spins the track backwards like a DJ rewind. Let go and it jumps back."
+        case .brake: return "Slows the track to a stop like pressing stop on a turntable. Let go to restart."
+        }
+    }
+    var icon: String {
+        switch self {
+        case .r1, .r2, .r4, .r8, .r16, .r32: return "circle.grid.2x2.fill"
+        case .hpfecho, .lpfecho, .crushecho, .delay, .dub: return "repeat"
+        case .spiral: return "tornado"
+        case .reverb: return "water.waves"
+        case .shimmer: return "sparkles"
+        case .riser: return "arrow.up.right"
+        case .noise: return "waveform"
+        case .trem: return "metronome"
+        case .pitch: return "arrow.up"
+        case .horn: return "megaphone.fill"
+        case .siren: return "light.beacon.max.fill"
+        case .laser: return "bolt.fill"
+        case .rewind: return "backward.fill"
+        case .brake: return "stop.circle.fill"
+        }
+    }
+}
 
 struct Event {
     enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec }
