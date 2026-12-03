@@ -27,8 +27,8 @@ final class DemoPlayer {
         loop = pendingLoop ?? style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
         loopRate = sr
         let h = DemoPlayer.peakHop
-        let n = (loop.count + h - 1) / h, kl = Float(1 - exp(-2 * Double.pi * 200 / sr)), kh = Float(1 - exp(-2 * Double.pi * 2500 / sr))
-        var pk = [Float](repeating: 0, count: n), b = [[Float]](repeating: [Float](repeating: 0, count: n), count: 3), lo: Float = 0, lp: Float = 0
+        let np = (loop.count + h - 1) / h, kl = Float(1 - exp(-2 * Double.pi * 200 / sr)), kh = Float(1 - exp(-2 * Double.pi * 2500 / sr))
+        var pk = [Float](repeating: 0, count: np), b = [[Float]](repeating: [Float](repeating: 0, count: np), count: 3), lo: Float = 0, lp: Float = 0
         for (j, v) in loop.enumerated() {
             lo += kl * (v - lo); lp += kh * (v - lp)
             let i = j / h; pk[i] = max(pk[i], abs(v)); b[0][i] = max(b[0][i], abs(lo)); b[1][i] = max(b[1][i], abs(lp - lo)); b[2][i] = max(b[2][i], abs(v - lp))
