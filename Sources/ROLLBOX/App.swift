@@ -51,6 +51,8 @@ enum Target {
     static let defaultKeys: [String: Int] = ["a": 0, "s": 1, "d": 2, "f": 3, "z": 4, "x": 5, "c": 6, "v": 7, "t": 200, "q": 300, "w": 301, "e": 302, "r": 303]
 }
 
+struct Setup: Codable { var name: String; var slots: [Int]; var knobs: [Double] }
+
 enum Tab: String, CaseIterable { case play = "Play", mapping = "Mapping", settings = "Settings" }
 
 // MARK: - Model
@@ -74,6 +76,8 @@ final class Model: ObservableObject {
     @Published var recNote = ""
     @Published var demoOn = false
     @Published var learnTarget: Int? = nil
+    @Published var setups: [Setup] { didSet { UserDefaults.standard.set(try? JSONEncoder().encode(setups), forKey: "setups") } }
+    @Published var setupName: String { didSet { UserDefaults.standard.set(setupName, forKey: "setup") } }
     @Published var learnMidi = true
     @Published var midiMap: [String: Int] { didSet { UserDefaults.standard.set(midiMap, forKey: "midimap") } }
     @Published var keyMap: [String: Int] { didSet { UserDefaults.standard.set(keyMap, forKey: "keymap") } }
@@ -97,17 +101,20 @@ final class Model: ObservableObject {
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
         slots = saved.count == 4 ? saved : [.hpfecho, .crushecho, .riser, .reverb]
-        midiMap = (d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]
+        midiMap = ((d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]).filter { $0.key.contains(":") } // drop the old format
+        setups = (d.data(forKey: "setups").flatMap { try? JSONDecoder().decode([Setup].self, from: $0) }) ?? []
+        setupName = d.string(forKey: "setup") ?? "Main"
         keyMap = (d.dictionary(forKey: "keymap") as? [String: Int]) ?? Target.defaultKeys
         accentHex = d.string(forKey: "accent") ?? COLORS[0]
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
-        midi.onNote = { [weak self] n, on in DispatchQueue.main.async { self?.midiNote(n, on) } }
-        midi.onCC = { [weak self] c, v in DispatchQueue.main.async { self?.midiCC(c, v) } }
+        midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
+        midi.onCC = { [weak self] dev, ch, c, v in DispatchQueue.main.async { self?.midiCC(dev, ch, c, v) } }
         midi.onClock = { [weak self] b in DispatchQueue.main.async { self?.lastClock = Date(); self?.clockOn = true; self?.send(Event(kind: .clock, a: b)) } }
         midi.onDevices = { [weak self] names in DispatchQueue.main.async { self?.midiDevices = names } }
         midi.start()
+        if setups.isEmpty { setups = [Setup(name: "Main", slots: slots.map(\.rawValue), knobs: knobs)] }
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollAudio() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.refresh() })
         pollAudio()
@@ -163,11 +170,11 @@ final class Model: ObservableObject {
     func fx(_ i: Int) -> FX { i < 4 ? [.r1, .r2, .r4, .r8][i] : slots[i - 4] }
     func on(_ i: Int, _ src: String) {
         let first = held[i].isEmpty; held[i].insert(src)
-        if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true }
+        if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true) }
     }
     func off(_ i: Int, _ src: String) {
         guard held[i].remove(src) != nil, held[i].isEmpty else { return }
-        send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false
+        send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false)
     }
     func setSlot(_ s: Int, _ f: FX) {
         for src in held[s + 4] { off(s + 4, src) }
@@ -203,36 +210,81 @@ final class Model: ObservableObject {
         }
     }
 
-    // MIDI: learned mappings first, then the LPD8 factory layout (notes 36-43, CC 70-77 on mk2 or 1-8 on mk1)
+    // MIDI: learned mappings first, then the LPD8 factory layout (notes 36-43, CC 70-77 on mk2 or 1-8 on mk1).
+    // Keys remember which controller they came from, so FLX4 and LPD8 mappings never clash.
+    private func mk(_ d: Device, _ note: Bool, _ ch: Int, _ num: Int) -> String {
+        d == .lpd ? "lpd:\(note ? "n" : "c"):\(num)" : "\(d.rawValue):\(note ? "n" : "c")\(ch):\(num)"
+    }
+    private func hasLearned(_ d: Device, _ t: Int) -> Bool { midiMap.contains { $0.value == t && $0.key.hasPrefix(d.rawValue + ":") } }
+    func lpdNote(_ i: Int) -> Int {
+        if let k = midiMap.first(where: { $0.value == i && $0.key.hasPrefix("lpd:n:") })?.key, let n = Int(k.split(separator: ":").last ?? "") { return n }
+        return 36 + i
+    }
     func midiLabel(_ t: Int) -> String {
-        if let k = midiMap.first(where: { $0.value == t })?.key { return (k.hasPrefix("n") ? "Note " : "CC ") + k.dropFirst() }
-        switch t { case 0..<8: return "Note \(36 + t)"; case 100..<108: return "CC \(70 + t - 100)"; default: return "Not set" }
+        var parts = midiMap.filter { $0.value == t }.keys.sorted().map { k -> String in
+            let p = k.split(separator: ":").map(String.init), dev = Device(rawValue: p[0]) ?? .other
+            let kind = p[1].hasPrefix("n") ? "Note" : "CC", ch = Int(p[1].dropFirst()).map { " ch \($0 + 1)" } ?? ""
+            return "\(dev.label) \(kind) \(p[2])\(dev == .lpd ? "" : ch)"
+        }
+        if !hasLearned(.lpd, t) {
+            if (0..<8).contains(t) { parts.insert("LPD8 Note \(36 + t)", at: 0) }
+            if (100..<108).contains(t) { parts.insert("LPD8 CC \(70 + t - 100)", at: 0) }
+        }
+        return parts.isEmpty ? "Not set" : parts.joined(separator: ", ")
     }
     func keyLabel(_ t: Int) -> String { keyMap.first(where: { $0.value == t }).map { $0.key == " " ? "Space" : $0.key.uppercased() } ?? "Not set" }
     private func log(_ s: String) { midiLog.insert(s, at: 0); if midiLog.count > 8 { midiLog.removeLast() } }
 
-    private func midiNote(_ n: Int, _ isOn: Bool) {
-        let t = midiMap["n\(n)"] ?? ((36...43).contains(n) && !midiMap.values.contains(n - 36) ? n - 36 : nil)
-        if isOn { log("Note \(n)" + (t.map { " → " + Target.name($0) } ?? "")) }
-        if let l = learnTarget, learnMidi, isOn { bindMidi("n\(n)", l); return }
-        if let t { fire(t, down: isOn, src: "midi\(n)") }
+    private func midiNote(_ d: Device, _ ch: Int, _ n: Int, _ isOn: Bool) {
+        let key = mk(d, true, ch, n)
+        let t = midiMap[key] ?? (d != .ddj && (36...43).contains(n) && !hasLearned(d, n - 36) ? n - 36 : nil)
+        if isOn { log("\(d.label) Note \(n)" + (d == .lpd ? "" : " ch \(ch + 1)") + (t.map { " → " + Target.name($0) } ?? "")) }
+        if let l = learnTarget, learnMidi, isOn { bindMidi(key, l, d); return }
+        if let t { fire(t, down: isOn, src: key) }
     }
-    private func midiCC(_ c: Int, _ v: Int) {
-        let def = (70...77).contains(c) ? 100 + c - 70 : (1...8).contains(c) ? 100 + c - 1 : nil
-        let t = midiMap["c\(c)"] ?? (def.flatMap { midiMap.values.contains($0) ? nil : $0 })
-        log("CC \(c) = \(v)" + (t.map { " → " + Target.name($0) } ?? ""))
-        if let l = learnTarget, learnMidi { bindMidi("c\(c)", l); return }
+    private func midiCC(_ d: Device, _ ch: Int, _ c: Int, _ v: Int) {
+        let key = mk(d, false, ch, c)
+        let def = d == .ddj ? nil : (70...77).contains(c) ? 100 + c - 70 : (1...8).contains(c) ? 100 + c - 1 : nil
+        let t = midiMap[key] ?? (def.flatMap { hasLearned(d, $0) ? nil : $0 })
+        log("\(d.label) CC \(c) = \(v)" + (t.map { " → " + Target.name($0) } ?? ""))
+        if let l = learnTarget, learnMidi { bindMidi(key, l, d); return }
         guard let t else { return }
-        if (100..<108).contains(t) { setKnob(t - 100, Double(v) / 127) } else { fire(t, down: v >= 64, src: "cc\(c)") }
+        if (100..<108).contains(t) { setKnob(t - 100, Double(v) / 127) } else { fire(t, down: v >= 64, src: key) }
     }
-    private func bindMidi(_ key: String, _ t: Int) {
-        var m = midiMap.filter { $0.value != t }; m[key] = t; midiMap = m; learnTarget = nil
+    private func bindMidi(_ key: String, _ t: Int, _ d: Device) {
+        var m = midiMap.filter { !($0.value == t && $0.key.hasPrefix(d.rawValue + ":")) }; m[key] = t; midiMap = m; learnTarget = nil
     }
     func learn(_ t: Int, midi: Bool) {
         if learnTarget == t && learnMidi == midi { learnTarget = nil } else { learnTarget = t; learnMidi = midi }
     }
+
+    // saved setups: the effect pads and knob positions
+    func loadSetup(_ name: String) {
+        guard let st = setups.first(where: { $0.name == name }) else { return }
+        for i in 4..<8 { for src in held[i] { off(i, src) } }
+        let sl = st.slots.compactMap { FX(rawValue: $0) }; if sl.count == 4 { slots = sl; UserDefaults.standard.set(st.slots, forKey: "slots") }
+        if st.knobs.count == 8 { for i in 0..<8 { setKnob(i, st.knobs[i]) } }
+        setupName = name
+    }
+    func saveSetup() {
+        let cur = Setup(name: setupName, slots: slots.map(\.rawValue), knobs: knobs)
+        if let i = setups.firstIndex(where: { $0.name == setupName }) { setups[i] = cur } else { setups.append(cur) }
+    }
+    func saveSetupAs() {
+        let a = NSAlert(); a.messageText = "Name this setup"; a.informativeText = "It saves your effect pads and knob positions."
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24)); f.placeholderString = "e.g. House night"; a.accessoryView = f
+        a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel"); a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let name = f.stringValue.trimmingCharacters(in: .whitespaces); guard !name.isEmpty else { return }
+        setupName = name; saveSetup()
+    }
+    func deleteSetup() {
+        guard setups.count > 1 else { return }
+        setups.removeAll { $0.name == setupName }; loadSetup(setups[0].name)
+    }
     func clearMapping(_ t: Int) { midiMap = midiMap.filter { $0.value != t }; keyMap = keyMap.filter { $0.value != t } }
     func resetMappings() { midiMap = [:]; keyMap = Target.defaultKeys }
+    var flxPads: Bool { midiDevices.contains { Device.of($0) == .ddj } }
 
     // keyboard
     private func key(_ ev: NSEvent) -> Bool {
@@ -335,6 +387,19 @@ struct Header: View {
                         }.buttonStyle(.plain)
                     }
                 }
+                Menu {
+                    ForEach(m.setups, id: \.name) { st in
+                        Button { m.loadSetup(st.name) } label: { Text(st.name == m.setupName ? "✓ " + st.name : "    " + st.name) }
+                    }
+                    Divider()
+                    Button("Save changes to “\(m.setupName)”") { m.saveSetup() }
+                    Button("Save as new setup…") { m.saveSetupAs() }
+                    if m.setups.count > 1 { Button("Delete “\(m.setupName)”") { m.deleteSetup() } }
+                } label: {
+                    Text("Setup: \(m.setupName)").font(.system(size: 12, weight: .semibold))
+                }
+                .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
+                .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
                 Spacer()
                 if m.tapMode { Chip("AUTO BPM") { m.send(Event(kind: .auto)) } }
                 Chip(m.demoOn ? "■ Stop test beat" : "▶ Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil) { m.toggleDemo() }
@@ -441,7 +506,9 @@ struct PadView: View {
             }.foregroundStyle(on ? txt : .white).padding(14)
             if i >= 4 {
                 Menu {
-                    ForEach(FX.slotChoices, id: \.self) { f in Button(f.name) { m.setSlot(i - 4, f) } }
+                    ForEach(FX.groups, id: \.0) { g in
+                        Section(g.0) { ForEach(g.1, id: \.self) { f in Button(f.name) { m.setSlot(i - 4, f) } } }
+                    }
                 } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(on ? txt : .white.opacity(0.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(12)
@@ -491,7 +558,7 @@ struct MappingView: View {
                     Chip("Reset to LPD8 defaults") { m.resetMappings() }
                 }.padding(.bottom, 6)
                 Text("Click a box, then hit a pad, turn a knob or press a key. Esc cancels.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.5)).padding(.bottom, 14)
-                HStack { col("CONTROL", 130); col("WHAT IT DOES", 180); col("LPD8 / MIDI", 150); col("KEYBOARD", 120); Spacer() }.padding(.horizontal, 14).padding(.bottom, 6)
+                HStack { col("CONTROL", 110); col("WHAT IT DOES", 150); col("CONTROLLER", 220); col("KEYBOARD", 100); Spacer() }.padding(.horizontal, 14).padding(.bottom, 6)
                 ScrollView {
                     VStack(spacing: 6) { ForEach(Target.all, id: \.self) { MapRow(t: $0) } }
                 }
@@ -501,6 +568,11 @@ struct MappingView: View {
                 Text("Test your controller").font(.system(size: 18, weight: .semibold))
                 Text(m.midiDevices.isEmpty ? "No MIDI controller plugged in. Everything still works with the mouse and keyboard, and Test beat lets you hear it." : "Connected: " + m.midiDevices.joined(separator: ", "))
                     .font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
+                if m.flxPads {
+                    Text("Want the FLX4's pads to play ROLLBOX? In rekordbox, put a deck's pads in SAMPLER mode with empty sampler slots. Then click a Controller box here and hit the FLX4 pad.")
+                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+                        .padding(12).background(RoundedRectangle(cornerRadius: 12).fill(m.accent.opacity(0.15)))
+                }
                 Label2("INCOMING").padding(.top, 6)
                 VStack(alignment: .leading, spacing: 6) {
                     if m.midiLog.isEmpty { Text("Hit a pad or turn a knob…").foregroundStyle(.white.opacity(0.35)) }
@@ -522,10 +594,10 @@ struct MapRow: View {
     let t: Int
     var body: some View {
         HStack {
-            Text(Target.name(t)).font(.system(size: 13, weight: .semibold)).frame(width: 130, alignment: .leading)
-            Text(Target.does(t, m)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).frame(width: 180, alignment: .leading)
-            cell(midi: true).frame(width: 150, alignment: .leading)
-            cell(midi: false).frame(width: 120, alignment: .leading).opacity((100..<108).contains(t) ? 0 : 1)
+            Text(Target.name(t)).font(.system(size: 13, weight: .semibold)).frame(width: 110, alignment: .leading)
+            Text(Target.does(t, m)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).frame(width: 150, alignment: .leading)
+            cell(midi: true).frame(width: 220, alignment: .leading)
+            cell(midi: false).frame(width: 100, alignment: .leading).opacity((100..<108).contains(t) ? 0 : 1)
             Spacer()
             Button { m.clearMapping(t) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.35)) }
                 .buttonStyle(.plain).help("Clear")
@@ -537,7 +609,7 @@ struct MapRow: View {
         let active = m.learnTarget == t && m.learnMidi == midi
         let label = active ? (midi ? "Hit a control…" : "Press a key…") : midi ? m.midiLabel(t) : m.keyLabel(t)
         return Button { m.learn(t, midi: midi) } label: {
-            Text(label).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 12).frame(height: 28)
+            Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail).padding(.horizontal, 12).frame(height: 28)
                 .foregroundStyle(active ? Color.white : label == "Not set" ? Color.white.opacity(0.3) : Color.white)
                 .background(Capsule().fill(active ? m.accent.opacity(0.35) : BG))
                 .overlay(Capsule().stroke(active ? m.accent : LINE))

@@ -128,6 +128,27 @@ final class OctaveUp {
     }
 }
 
+// DJ sounds, synthesized here: 4 air horn, 5 laser
+func synthFX(_ name: Int, sr: Float) -> [Float] {
+    let len = Int(sr * (name == 4 ? 0.55 : 0.4)); var o = [Float](repeating: 0, count: len)
+    var bq = Biquad(); bq.set(.bp, 1600, 0.9, sr); var p1: Float = 0, p2: Float = 0, p3: Float = 0
+    for i in 0..<len {
+        let t = Float(i) / sr
+        if name == 4 {
+            let drop: Float = t > 0.45 ? 1 - (t - 0.45) * 1.5 : 1
+            p1 += 392 * drop / sr; p2 += 494 * drop / sr; p3 += 588 * drop / sr
+            let saw = (2 * (p1 - p1.rounded(.down)) - 1) + (2 * (p2 - p2.rounded(.down)) - 1) + 0.7 * (2 * (p3 - p3.rounded(.down)) - 1)
+            let env = min(1, t / 0.01) * (t > 0.48 ? max(0, 1 - (t - 0.48) / 0.07) : 1)
+            o[i] = tanh(bq.L(saw) * 2.5) * env
+        } else {
+            p1 += (150 + 2850 * exp(-t * 14)) / sr
+            o[i] = (sin(TAU * p1) + 0.35 * sin(TAU * p1 * 2.01)) * exp(-t * 7)
+        }
+    }
+    let pk = o.map { abs($0) }.max() ?? 1
+    return o.map { $0 * 0.85 / pk }
+}
+
 // drums: synthesized here, nothing sampled
 func synthDrum(_ name: Int, sr: Float) -> [Float] {
     let secs: [Float] = [0.5, 0.35, 0.4, 0.15]
@@ -153,12 +174,19 @@ func synthDrum(_ name: Int, sr: Float) -> [Float] {
 
 enum FX: Int, CaseIterable {
     case r1, r2, r4, r8, r16, hpfecho, lpfecho, crushecho, riser, noise, trem, pitch, delay, spiral, dub, reverb, shimmer
+    case horn, siren, laser, rewind, brake // new ones go at the end so saved layouts keep working
     var name: String {
         ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "White Noise", "Noise",
-         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer"][rawValue]
+         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake"][rawValue]
     }
     var rollBeats: Double? { [4, 2, 1, 0.5, 0.25][safe: rawValue] }
-    static let slotChoices: [FX] = [.hpfecho, .lpfecho, .crushecho, .riser, .noise, .trem, .pitch, .r16, .delay, .spiral, .dub, .reverb, .shimmer]
+    // the effect-pad menu, in groups
+    static let groups: [(String, [FX])] = [
+        ("Echo and space", [.hpfecho, .lpfecho, .crushecho, .delay, .dub, .spiral, .reverb, .shimmer]),
+        ("Build and texture", [.riser, .noise, .trem, .pitch, .r16]),
+        ("DJ sounds", [.horn, .siren, .laser]),
+        ("Track tricks", [.rewind, .brake]),
+    ]
 }
 extension Array { subscript(safe i: Int) -> Element? { i >= 0 && i < count ? self[i] : nil } }
 
@@ -175,7 +203,7 @@ final class Engine {
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
-    let drums: [[Float]]; var drum = 1
+    let drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser
     struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false }
     var voices = [Voice](repeating: Voice(), count: 8), nextVoice = 0
     var held = [Bool](repeating: false, count: FX.allCases.count)
@@ -186,6 +214,9 @@ final class Engine {
     let hpf: Echo, lpf: Echo, crush: Echo, delay: Echo, spiral: Echo, dub: Echo
     let rev: FDN, shim: FDN, oct: OctaveUp
     var shimFb: Float = 0, djf = Biquad(), djOn = false, riserHp = Biquad(), noiseHp = Biquad(), riseNz = Biquad()
+    // track tricks: the track is read back from this tape at a changing speed
+    let tape: DelayLine; var tapeD: Float = 0, tapeRate: Float = 1, tapeGain: Float = 1, brakeOn = false, rewindOn = false
+    var sirenEnv: Float = 0, sirenPh: Float = 0
     var noiseEnv: Float = 0, tremEnv: Float = 0, riser: Float = 0, riserOn = false, spiralT: Float = 0
     let kLow: Float
     // tempo detection feed: onset strength per hop, read by Tempo on another thread
@@ -204,7 +235,8 @@ final class Engine {
 
     init(sampleRate: Double) {
         sr = Float(sampleRate)
-        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) }
+        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))]
+        tape = DelayLine(Int(8 * sampleRate))
         hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
         delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
         rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr)
@@ -260,6 +292,9 @@ final class Engine {
         anchor(t - offset, nb, keep: 0)
     }
     var onHit: ((Double) -> Void)? // self-test only
+    private func oneShot(_ buf: Int, _ g: Float) {
+        voices[nextVoice] = Voice(buf: buf, p: 0, rate: 1, g: g, live: true); nextVoice = (nextVoice + 1) % voices.count
+    }
     private func hit() {
         onHit?(n)
         let rate = pow(2, ((k[1] - 0.5) * 24 + pitchRise) / 12)
@@ -287,6 +322,10 @@ final class Engine {
         case .reverb: rev.on = true
         case .shimmer: shim.on = true
         case .riser: riserOn = true; riser = 0
+        case .horn: oneShot(4, 0.4 + k[4] * 0.6)
+        case .laser: oneShot(5, 0.4 + k[4] * 0.6)
+        case .brake: brakeOn = true; rewindOn = false; tapeRate = 1; tapeGain = 1
+        case .rewind: rewindOn = true; brakeOn = false; tapeRate = 1; tapeGain = 1
         default: break
         }
     }
@@ -311,6 +350,8 @@ final class Engine {
         case .shimmer: shim.on = false
         case .riser: riserOn = false
         case .pitch: pitchRise = 0
+        case .brake: brakeOn = false
+        case .rewind: rewindOn = false
         default: break
         }
     }
@@ -339,7 +380,7 @@ final class Engine {
         if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
         if spiral.on { spiralT = min(1, spiralT + blk / (4 * fspb)) }
         let dEcho = echoBeats * fspb, dDelay = 0.5 * fspb, dDub = 0.75 * fspb, dSpiral = fspb * max(1 / 16, pow(2, -4 * spiralT))
-        let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue]
+        let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue], siren = held[FX.siren.rawValue]
         let nzRate = nz ? 1 / (0.25 * fspb) : 1 / fspb
         let lfoStep = TAU / sr * 0.3
 
@@ -354,6 +395,18 @@ final class Engine {
                 let lo = log(1 + 1000 * eLo / Float(hop)), all = log(1 + 1000 * eAll / Float(hop))
                 ons[fc % ow] = max(0, lo - pLo) + 0.5 * max(0, all - pAll)
                 pLo = lo; pAll = all; eLo = 0; eAll = 0; hc = 0; fc += 1
+            }
+            // track tricks: brake slows the track to a stop over one beat, rewind spins it backwards
+            tape.push(l, r)
+            if brakeOn || rewindOn || tapeD > 0 {
+                if brakeOn { tapeRate = max(0, tapeRate - 1 / fspb) }
+                else if rewindOn { tapeRate = max(-4, tapeRate - 5 / (0.75 * fspb)) }
+                else { tapeD = 0; tapeRate = 1 }
+                if brakeOn || rewindOn {
+                    tapeD = min(Float(tape.n - 8), tapeD + 1 - tapeRate)
+                    tapeGain += ((tapeD >= Float(tape.n - 8) ? 0 : 1) - tapeGain) * 0.01
+                    tape.tap(max(1, tapeD)); l = tape.ol * tapeGain; r = tape.or * tapeGain
+                }
             }
             // dry path: DJ filter, riser HPF, tremolo
             if djOn { l = djf.L(l); r = djf.R(r) }
@@ -380,6 +433,13 @@ final class Engine {
                 if p + 1 >= b.count { voices[v].live = false; continue }
                 let s = (b[p] + (b[p + 1] - b[p]) * (voices[v].p - Float(p))) * voices[v].g
                 yl += s; yr += s; voices[v].p += voices[v].rate
+            }
+            // siren: rises and falls over two beats while held
+            sirenEnv += ((siren ? 1 : 0) - sirenEnv) * 0.003
+            if sirenEnv > 1e-4 {
+                let f = 650 + 550 * (0.5 - 0.5 * cos(TAU * Float((bp / 2).truncatingRemainder(dividingBy: 1))))
+                sirenPh += f / sr; if sirenPh > 1 { sirenPh -= 1 }
+                let v = tanh(3 * sin(TAU * sirenPh)) * sirenEnv * (0.15 + k[4] * 0.25); yl += v; yr += v
             }
             // noise + riser
             noiseEnv += ((nz ? 1 : 0) - noiseEnv) * nzRate
