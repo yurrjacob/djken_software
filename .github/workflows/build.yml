@@ -1,6 +1,7 @@
 name: Build ROLLBOX
 on: { push: { branches: [main] }, workflow_dispatch: {} }
 permissions: { contents: write }
+concurrency: { group: release, cancel-in-progress: false } # one build at a time, so the newest is always the one published last
 jobs:
   build:
     runs-on: macos-15
