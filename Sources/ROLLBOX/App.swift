@@ -200,6 +200,12 @@ final class Model: ObservableObject {
     @Published var oneRoll: Bool { didSet { UserDefaults.standard.set(oneRoll, forKey: "oneRoll"); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)) } }
     @Published var metro = false { didSet { pushMetro() } }
     @Published var showWave: Bool = UserDefaults.standard.object(forKey: "showWave") as? Bool ?? true { didSet { UserDefaults.standard.set(showWave, forKey: "showWave") } }
+    // waveform look (Settings › Waveform)
+    @Published var waveColor: Int = UserDefaults.standard.integer(forKey: "waveColor") { didSet { UserDefaults.standard.set(waveColor, forKey: "waveColor") } }
+    @Published var waveZoom: Int = UserDefaults.standard.object(forKey: "waveZoom") as? Int ?? 1 { didSet { UserDefaults.standard.set(waveZoom, forKey: "waveZoom") } }
+    @Published var waveSize: Int = UserDefaults.standard.object(forKey: "waveSize") as? Int ?? 1 { didSet { UserDefaults.standard.set(waveSize, forKey: "waveSize") } }
+    @Published var waveBeats: Bool = UserDefaults.standard.object(forKey: "waveBeats") as? Bool ?? true { didSet { UserDefaults.standard.set(waveBeats, forKey: "waveBeats") } }
+    @Published var waveSolid: Bool = UserDefaults.standard.bool(forKey: "waveSolid") { didSet { UserDefaults.standard.set(waveSolid, forKey: "waveSolid") } }
     var demoBeatSamples: Double? { practiceLoop == nil ? 60 / demoStyle.bpm * demo.loopRate : nil } // beat lines for the built-in beats
     @Published var metroVol: Double { didSet { UserDefaults.standard.set(metroVol, forKey: "metroVol"); pushMetro() } }
     func pushMetro() { send(Event(kind: .metro, a: metro ? 1 : 0, b: metroVol)) }
@@ -878,7 +884,7 @@ struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         VStack(spacing: m.simple ? 20 : 14) {
-            if m.showWave && m.demoOn { WaveformBar().frame(height: 62) }
+            if m.showWave && m.demoOn { WaveformBar().frame(height: [44, 62, 90][m.waveSize]) }
             if m.simple {
                 HStack(spacing: 20) { TempoCard().frame(width: 400); DrumCard().frame(width: 380); ConnectionsCard() }.frame(height: 196)
                 HStack(spacing: 20) { SimplePadsCard(); KnobsCard().frame(width: 390) }
@@ -1062,15 +1068,22 @@ struct WaveformBar: View {
             Canvas { c, sz in
                 let d = m.demo, pk = d.peaks, hop = Double(DemoPlayer.peakHop)
                 guard pk.count > 1 else { return }
-                let total = Double(pk.count) * hop, win = 4 * d.loopRate, pos = d.position, w = sz.width, mid = sz.height / 2
+                let total = Double(pk.count) * hop, win = [2.0, 4, 8][m.waveZoom] * d.loopRate, pos = d.position, w = sz.width, mid = sz.height / 2
+                let step = m.waveSolid ? 1.0 : 2.0, bw: CGFloat = m.waveSolid ? 1.2 : 1.4
+                let col: Color = [m.accent, Color(hex: "#2f8cff"), Color(hex: "#ff8a1f"), Color.white, m.accent][min(4, m.waveColor)]
                 func wrap(_ x: Double) -> Double { let r = x.truncatingRemainder(dividingBy: total); return r < 0 ? r + total : r }
-                var past = Path(), next = Path()
-                for x in stride(from: 0.0, to: Double(w), by: 2) {
-                    let at = wrap(pos + (x / Double(w) - 0.5) * win), v = CGFloat(pk[min(pk.count - 1, Int(at / hop))]) * (mid - 4)
-                    let r = CGRect(x: x, y: mid - v, width: 1.4, height: max(1, v * 2))
+                let threeBand = m.waveColor == 4
+                var past = Path(), next = Path(), bp = [Path(), Path(), Path()]
+                for x in stride(from: 0.0, to: Double(w), by: step) {
+                    let at = wrap(pos + (x / Double(w) - 0.5) * win), i = min(pk.count - 1, Int(at / hop))
+                    if threeBand { // rekordbox-style: bass blue, mids orange, highs white, drawn on top of each other
+                        for k in 0..<3 { let v = CGFloat(d.bands[k][i]) * (mid - 4); bp[k].addRect(CGRect(x: x, y: mid - v, width: bw, height: max(1, v * 2))) }
+                        continue
+                    }
+                    let v = CGFloat(pk[i]) * (mid - 4), r = CGRect(x: x, y: mid - v, width: bw, height: max(1, v * 2))
                     if x < Double(w) / 2 { past.addRect(r) } else { next.addRect(r) }
                 }
-                if let beat = m.demoBeatSamples { // a faint line on every beat, brighter on beat 1
+                if m.waveBeats, let beat = m.demoBeatSamples { // a faint line on every beat, brighter on beat 1
                     var b = ((pos - win / 2) / beat).rounded(.up)
                     while b * beat < pos + win / 2 {
                         let x = ((b * beat - pos) / win + 0.5) * Double(w), bar = Int(b) % 4 == 0
@@ -1078,8 +1091,13 @@ struct WaveformBar: View {
                         b += 1
                     }
                 }
-                c.fill(past, with: .color(m.accent.opacity(0.45)))
-                c.fill(next, with: .color(m.accent))
+                if threeBand {
+                    for (k, cc) in [Color(hex: "#2f6bff"), Color(hex: "#ff9a2e"), Color.white].enumerated() { c.fill(bp[k], with: .color(cc.opacity(k == 2 ? 0.85 : 1))) }
+                    c.fill(Path(CGRect(x: 0, y: 0, width: w / 2, height: sz.height)), with: .color(.black.opacity(0.35))) // dim what already played
+                } else {
+                    c.fill(past, with: .color(col.opacity(0.45)))
+                    c.fill(next, with: .color(col))
+                }
                 c.fill(Path(CGRect(x: w / 2 - 1, y: 0, width: 2, height: sz.height)), with: .color(.white))
             }
         }
@@ -1610,10 +1628,16 @@ struct SettingsPage: View {
                         ModePicker()
                     }
                     note("Simple: the original ROLLBOX. LPD8: everything the RMX-1000 has, drawn as your controller.")
-                    row("Waveform") {
-                        Toggle("Show the waveform while the test beat plays", isOn: $m.showWave).toggleStyle(.switch).controlSize(.small)
-                    }
-                }.frame(height: 270)
+                }.frame(height: 230)
+                Card("WAVEFORM", help: "The scrolling waveform at the top of Play while the test beat or a practice song plays.") {
+                    row("Show") { Toggle("", isOn: $m.showWave).labelsHidden().toggleStyle(.switch) }
+                    row("Color") { seg($m.waveColor, ["Your color", "Blue", "Orange", "White", "3-band"]) }
+                    note("3-band colors it like rekordbox: bass blue, mids orange, highs white.")
+                    row("Zoom") { seg($m.waveZoom, ["Close", "Normal", "Far"]) }
+                    row("Size") { seg($m.waveSize, ["Small", "Medium", "Large"]) }
+                    row("Style") { seg(Binding(get: { m.waveSolid ? 1 : 0 }, set: { m.waveSolid = $0 == 1 }), ["Bars", "Solid"]) }
+                    row("Beat lines") { Toggle("", isOn: $m.waveBeats).labelsHidden().toggleStyle(.switch) }
+                }
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
                     row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
                     row("") { HStack(spacing: 10) { Pill("Check now", height: 32) { u.check() }; if u.available != nil { Pill("Update now", fill: m.accent, height: 32) { u.install() } } } }
@@ -1648,6 +1672,19 @@ struct SettingsPage: View {
         HStack(spacing: 0) { Text(label).foregroundStyle(DIM).frame(width: 130, alignment: .leading); v() }.font(.system(size: 14))
     }
     func note(_ s: String) -> some View { Text(s).font(.system(size: 12)).foregroundStyle(FAINT).padding(.leading, 130).padding(.bottom, 6) }
+    // a row of choices that lights up the picked one, in the app's style
+    func seg(_ sel: Binding<Int>, _ names: [String]) -> some View {
+        HStack(spacing: 4) {
+            ForEach(names.indices, id: \.self) { i in
+                let on = sel.wrappedValue == i
+                Button { sel.wrappedValue = i } label: {
+                    Text(names[i]).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
+                        .foregroundStyle(on ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                        .padding(.horizontal, 11).frame(height: 28).background(Capsule().fill(on ? m.accent : Color.clear)).contentShape(Capsule())
+                }.buttonStyle(.plain)
+            }
+        }.padding(3).background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+    }
 }
 
 // MARK: - Color helpers

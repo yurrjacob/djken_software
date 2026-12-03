@@ -10,7 +10,7 @@ final class DemoPlayer {
     private var loop: [Float] = [], pos = 0.0
     // for the waveform: loudest sample in every 256, where we are, and the loop's sample rate
     static let peakHop = 256
-    private(set) var peaks: [Float] = [], loopRate = 48000.0
+    private(set) var peaks: [Float] = [], bands: [[Float]] = [[], [], []], loopRate = 48000.0 // bands: low, mid, high (for 3-band colors)
     var position: Double { pos } // ponytail: read without a lock; a slightly stale value only nudges the drawing
     var rate = 1.0 // playback speed, like a pitch fader (written by the UI, read by the audio thread)
     private let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
@@ -27,8 +27,14 @@ final class DemoPlayer {
         loop = pendingLoop ?? style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
         loopRate = sr
         let h = DemoPlayer.peakHop
-        peaks = stride(from: 0, to: loop.count, by: h).map { i in var mx: Float = 0; for j in i..<min(i + h, loop.count) { mx = max(mx, abs(loop[j])) }; return mx }
-        if let top = peaks.max(), top > 0 { peaks = peaks.map { $0 / top } }
+        let n = (loop.count + h - 1) / h, kl = Float(1 - exp(-2 * Double.pi * 200 / sr)), kh = Float(1 - exp(-2 * Double.pi * 2500 / sr))
+        var pk = [Float](repeating: 0, count: n), b = [[Float]](repeating: [Float](repeating: 0, count: n), count: 3), lo: Float = 0, lp: Float = 0
+        for (j, v) in loop.enumerated() {
+            lo += kl * (v - lo); lp += kh * (v - lp)
+            let i = j / h; pk[i] = max(pk[i], abs(v)); b[0][i] = max(b[0][i], abs(lo)); b[1][i] = max(b[1][i], abs(lp - lo)); b[2][i] = max(b[2][i], abs(v - lp))
+        }
+        let top = max(pk.max() ?? 1, 1e-6)
+        peaks = pk.map { $0 / top }; bands = b.map { $0.map { min(1, $0 / top) } }
         let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
         let n = AVAudioSourceNode(format: fmt) { [unowned self] _, ts, count, abl in
             let frames = min(8192, Int(count)), bufs = UnsafeMutableAudioBufferListPointer(abl)
