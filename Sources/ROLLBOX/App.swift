@@ -42,13 +42,15 @@ enum Snapshot {
                     try? png.write(to: URL(fileURLWithPath: "\(dir)/\(t.rawValue)-\(w)x\(h).png"))
                 }
             }
-            m.tab = .play; m.controllerView = true
+            for md in PlayMode.allCases {
+            m.tab = .play; m.setMode(md)
             let v = ContentView().environmentObject(m).environmentObject(m.updater).frame(width: CGFloat(w), height: CGFloat(h)).preferredColorScheme(.dark)
             let r = ImageRenderer(content: v); r.scale = 1
             if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: "\(dir)/LPD8-\(w)x\(h).png"))
+                try? png.write(to: URL(fileURLWithPath: "\(dir)/Mode-\(md.rawValue)-\(w)x\(h).png"))
             }
-            m.controllerView = false
+            }
+            m.setMode(.simple)
         }
     }
 }
@@ -71,6 +73,21 @@ let KNOB_HELP = [
     "Isolate FX on the highs (hats, cymbals). Left and right do the two halves of the Isolate mode.",
     "How loud the drum rolls are.",
 ]
+// Simple mode: the original ROLLBOX knobs
+let SIMPLE_KNOBS = [KnobDef(name: "SOUND", def: 0.375, eng: nil), KnobDef(name: "PITCH", def: 0.5, eng: 1), KnobDef(name: "DRUMS", def: 0.8, eng: 0),
+                    KnobDef(name: "FILTER", def: 0.5, eng: 6), KnobDef(name: "FX LEVEL", def: 0.6, eng: 4), KnobDef(name: "TIME", def: 0.4, eng: 2),
+                    KnobDef(name: "FEEDBACK", def: 0.55, eng: 3), KnobDef(name: "SPACE", def: 0.5, eng: 5)]
+let SIMPLE_KNOB_HELP = [
+    "Picks which drum the roll pads play: Kick, Snare, Clap or Hi-Hat.",
+    "Makes the drums higher or lower. 0 is normal.",
+    "How loud the drum rolls are.",
+    "A DJ filter on the whole mix. Turn left for muffled (no highs), right for thin (no bass). Middle is off.",
+    "How loud the effects are: echoes, reverb and so on.",
+    "How far apart the echo repeats are, in beats. 1/2 is the classic.",
+    "How many times the echo repeats before fading. Turn it up for long tails.",
+    "How big the reverb sounds. Higher means a bigger room and a longer tail.",
+]
+enum PlayMode: String, CaseIterable { case simple = "Simple", rmx = "RMX", lpd8 = "LPD8" }
 let ISO_MODES = ["Isolator", "Cut / Add", "Trans / Roll", "Gate / Drive"]
 let ISO_SIDES = [("KILL", "BOOST"), ("CUT", "ADD"), ("TRANS", "ROLL"), ("GATE", "DRIVE")]
 let PAD_ROLES = ["Build Up", "Break Down", "Isolate", "Release"] // pads 5-8
@@ -90,7 +107,7 @@ enum Target {
     static func does(_ t: Int, _ m: Model) -> String {
         switch t {
         case 0..<8: return m.padName(t)
-        case 100..<108: return KNOBS[t - 100].name.capitalized
+        case 100..<108: return m.kdefs[t - 100].name.capitalized
         case 200: return "Sets the BPM by hand"
         default: return "Plays it and makes it the roll sound"
         }
@@ -131,7 +148,28 @@ final class Model: ObservableObject {
     @Published var fxSong = true { didSet { pushSource() } }
     @Published var fxDrums = false { didSet { pushSource() } }
     @Published var uiLocked = false
-    @Published var controllerView: Bool = UserDefaults.standard.bool(forKey: "controllerView") { didSet { UserDefaults.standard.set(controllerView, forKey: "controllerView") } }
+    // Simple = the original ROLLBOX (hold any effect, original knobs). RMX and LPD8 = the full RMX-1000 layout, two ways of showing it.
+    @Published private(set) var mode: PlayMode = PlayMode(rawValue: UserDefaults.standard.string(forKey: "playMode") ?? "") ?? .simple
+    var simple: Bool { mode == .simple }
+    var kdefs: [KnobDef] { simple ? SIMPLE_KNOBS : KNOBS }
+    var khelp: [String] { simple ? SIMPLE_KNOB_HELP : KNOB_HELP }
+    private var knobKey: String { simple ? "knobs" : "knobs-rmx" }
+    @Published var simpleSlots: [FX] = []
+    func setMode(_ new: PlayMode) {
+        guard new != mode else { return }
+        if simple != (new == .simple) {
+            for i in 0..<8 { for src in held[i] { off(i, src) } }
+            if !simple { // leave the RMX sections switched off
+                setBuildOn(false); setBreakOn(false); setIsoActive(false); if padsOn[7] { releaseLever(false) }
+                xHold = false; xMute = false; bankB = false; overdub = false; divide = false; fxSong = true; fxDrums = false
+                for b in 0..<3 { send(Event(kind: .isoKnob, id: b, a: 0)) }
+            } else { send(Event(kind: .knob, id: 6, a: 0.5)) } // DJ filter off
+            mode = new
+            knobs = (UserDefaults.standard.array(forKey: knobKey) as? [Double]) ?? kdefs.map(\.def)
+            for i in 0..<8 { sendKnob(i) }
+        } else { mode = new }
+        UserDefaults.standard.set(mode.rawValue, forKey: "playMode")
+    }
     @Published var practiceName: String? = nil
     private var practiceLoop: [Float]? = nil
     @Published var audioText = "Open rekordbox"
@@ -182,7 +220,10 @@ final class Model: ObservableObject {
                                                               reason: "Live audio effects for rekordbox")
     init() {
         let d = UserDefaults.standard
-        knobs = (d.array(forKey: "knobs-rmx") as? [Double]) ?? KNOBS.map(\.def)
+        let startMode = PlayMode(rawValue: d.string(forKey: "playMode") ?? "") ?? .simple
+        knobs = (d.array(forKey: startMode == .simple ? "knobs" : "knobs-rmx") as? [Double]) ?? (startMode == .simple ? SIMPLE_KNOBS : KNOBS).map(\.def)
+        let ss = ((d.array(forKey: "slots-simple") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }.filter { FX.rmx.contains($0) }
+        simpleSlots = ss.count == 4 ? ss : [.riser, .delay, .hpfecho, .brake]
         drumSound = d.object(forKey: "drumSound") as? Int ?? 1
         isoMode = d.object(forKey: "isoMode") as? Int ?? 0
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
@@ -335,11 +376,11 @@ final class Model: ObservableObject {
     func send(_ ev: Event) { engine?.post(ev) }
 
     // pads: 0-3 rolls, 4-7 effect slots
-    func fx(_ i: Int) -> FX { i < 4 ? rolls[i] : slots[i - 4] }
+    func fx(_ i: Int) -> FX { i < 4 ? rolls[i] : simple ? simpleSlots[i - 4] : slots[i - 4] }
     var buildFX: FX { slots[0] }
     var breakFX: FX { slots[1] }
     var relFX: FX { slots[3] }
-    func padName(_ i: Int) -> String { i == 6 ? ISO_MODES[isoMode] : name(fx(i)) }
+    func padName(_ i: Int) -> String { i == 6 && !simple ? ISO_MODES[isoMode] : name(fx(i)) }
     func name(_ f: FX) -> String {
         if let k = f.ownSlot, !ownPaths[k].isEmpty { return URL(fileURLWithPath: ownPaths[k]).deletingPathExtension().lastPathComponent }
         return f.name
@@ -378,6 +419,7 @@ final class Model: ObservableObject {
     func on(_ i: Int, _ src: String) {
         let first = held[i].isEmpty; held[i].insert(src)
         guard first else { return }
+        if simple && i >= 4 { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true); return }
         switch i {
         case 4: setBuildOn(!buildOn)
         case 5: setBreakOn(!breakOn)
@@ -388,8 +430,8 @@ final class Model: ObservableObject {
     }
     func off(_ i: Int, _ src: String) {
         guard held[i].remove(src) != nil, held[i].isEmpty else { return }
-        if i == 7 { releaseLever(false) }
-        if i < 4 { send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false) }
+        if i == 7 && !simple { releaseLever(false) }
+        if i < 4 || simple { send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false) }
     }
     func setBuildOn(_ on: Bool) { guard on != buildOn else { return }; send(Event(kind: on ? .padOn : .padOff, id: buildFX.rawValue)); buildOn = on; padsOn[4] = on; midi.light(note: lpdNote(4), on: on) }
     func setBreakOn(_ on: Bool) { guard on != breakOn else { return }; send(Event(kind: on ? .padOn : .padOff, id: breakFX.rawValue)); breakOn = on; padsOn[5] = on; midi.light(note: lpdNote(5), on: on) }
@@ -419,6 +461,7 @@ final class Model: ObservableObject {
     func deleteOverdub() { send(Event(kind: .odClear)) }
     // pad i (0-7) gets a new sound: rolls on 1-4, effects on 5-8
     func setPad(_ i: Int, _ f: FX) {
+        if i >= 4 && simple { for src in held[i] { off(i, src) }; simpleSlots[i - 4] = f; UserDefaults.standard.set(simpleSlots.map(\.rawValue), forKey: "slots-simple"); return }
         if i >= 4 { if i != 6 { choose(i - 4, f) }; return }
         for src in held[i] { off(i, src) }
         rolls[i] = f; UserDefaults.standard.set(rolls.map(\.rawValue), forKey: "rolls")
@@ -427,15 +470,28 @@ final class Model: ObservableObject {
     func releaseAll(_ match: (String) -> Bool) { for i in 0..<8 { for src in held[i] where match(src) { off(i, src) } } }
     func setKnob(_ i: Int, _ v: Double) {
         knobs[i] = min(1, max(0, v)); sendKnob(i)
-        UserDefaults.standard.set(knobs, forKey: "knobs-rmx")
+        UserDefaults.standard.set(knobs, forKey: knobKey)
     }
     private func sendKnob(_ i: Int) {
         let v = knobs[i]
+        if simple {
+            if let eng = SIMPLE_KNOBS[i].eng { send(Event(kind: .knob, id: eng, a: v)) } else { let d = min(3, Int(v * 4)); if d != drumSound { drumSound = d }; send(Event(kind: .drum, id: d)) }
+            return
+        }
         if let band = KNOBS[i].iso { let c = (v - 0.5) * 2; send(Event(kind: .isoKnob, id: band, a: abs(c) < 0.06 ? 0 : c)); return } // small dead zone in the middle
         if let eng = KNOBS[i].eng { send(Event(kind: .knob, id: eng, a: v)); if eng == 3 { send(Event(kind: .knob, id: 5, a: v)) } } // SUB 2 also sets reverb size
     }
     func knobText(_ i: Int) -> String {
         let v = knobs[i]
+        if simple {
+            switch i {
+            case 0: return SOUND_NAMES[sound]
+            case 1: let st = Int(((v - 0.5) * 24).rounded()); return st > 0 ? "+\(st)" : "\(st)"
+            case 3: return v < 0.47 ? "LOW" : v > 0.53 ? "HIGH" : "OFF"
+            case 5: return ["1/4", "1/2", "3/4", "1"][min(3, Int(v * 4))]
+            default: return "\(Int((v * 100).rounded()))"
+            }
+        }
         switch i {
         case 1: return ["1/4", "1/2", "3/4", "1"][min(3, Int(v * 4))]
         case 3: let st = Int(((v - 0.5) * 24).rounded()); return st > 0 ? "+\(st)" : "\(st)"
@@ -447,8 +503,8 @@ final class Model: ObservableObject {
         }
     }
     func tap() { send(Event(kind: .tap, a: 0.012)) }
-    func pickSound(_ s: Int) { drumSound = s; send(Event(kind: .drum, id: s)) }
-    func tapSound(_ s: Int) { drumSound = s; send(Event(kind: .tapDrum, id: s)) } // plays it and makes it the roll sound
+    func pickSound(_ s: Int) { if simple { setKnob(0, (Double(s) + 0.5) / 4) } else { drumSound = s; send(Event(kind: .drum, id: s)) } }
+    func tapSound(_ s: Int) { if simple { setKnob(0, (Double(s) + 0.5) / 4) }; drumSound = s; send(Event(kind: .tapDrum, id: s)) } // plays it and makes it the roll sound
 
     // a control fired (from MIDI or keyboard)
     private func fire(_ t: Int, down: Bool, src: String) {
@@ -490,7 +546,7 @@ final class Model: ObservableObject {
         guard d != .ddj else { return }
         let pad = v % 8
         log("\(d.label) PROG CHNG pad \(pad + 1)")
-        if pad < 4 { tapSound(pad) } else { cycle(pad - 4) }
+        if pad < 4 { tapSound(pad) } else if !simple { cycle(pad - 4) }
     }
     private func midiNote(_ d: Device, _ ch: Int, _ n: Int, _ isOn: Bool) {
         let key = mk(d, true, ch, n)
@@ -708,6 +764,7 @@ struct TopBar: View {
                 }
             }
             Spacer()
+            ModePicker().explains("Simple: the original ROLLBOX, hold any effect. RMX: the full RMX-1000 layout. LPD8: the RMX layout drawn as your controller.", m)
             Menu {
                 ForEach(m.setups, id: \.name) { st in
                     Button { m.loadSetup(st.name) } label: { Text(st.name == m.setupName ? "✓ " + st.name : "    " + st.name) }
@@ -801,9 +858,12 @@ struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         VStack(spacing: 20) {
-            QuickBar().frame(height: 104)
-            if m.controllerView { LPD8Card() } else {
-                HStack(spacing: 20) { PadsCard(); KnobsCard().frame(width: 390) }
+            if m.simple {
+                HStack(spacing: 20) { TempoCard().frame(width: 400); DrumCard().frame(width: 380); ConnectionsCard() }.frame(height: 196)
+                HStack(spacing: 20) { SimplePadsCard(); KnobsCard().frame(width: 390) }
+            } else {
+                QuickBar().frame(height: 104)
+                if m.mode == .lpd8 { LPD8Card() } else { HStack(spacing: 20) { PadsCard(); KnobsCard().frame(width: 390) } }
             }
             HintBar()
         }
@@ -822,6 +882,138 @@ struct PlayPage: View {
     }
 }
 
+struct TempoCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("TEMPO", help: "With Link on (Settings), ROLLBOX uses rekordbox's own beat grid, so rolls land exactly on the beats you see in rekordbox. Otherwise it listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
+            HStack(alignment: .center, spacing: 18) {
+                BpmField(text: m.bpmText, size: 48, width: 140) { m.setBpm($0) }
+                    .explains("Click the BPM to type it in yourself (60 to 200). Press AUTO to go back to finding it automatically.", m)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Circle().fill(m.locked ? OK : Color.orange).frame(width: 8, height: 8)
+                        Text(m.stateText).font(.system(size: 12, weight: .semibold)).tracking(1.5).foregroundStyle(m.locked ? OK : DIM)
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 3).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 22, height: 8) }
+                    }
+                    HStack(spacing: 6) {
+                        Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
+                        Pill("÷2", height: 30) { m.send(Event(kind: .scale, a: 0.5)) }.explains("Halves the BPM, if it reads double.", m)
+                        Pill("×2", height: 30) { m.send(Event(kind: .scale, a: 2)) }.explains("Doubles the BPM, if it reads half.", m)
+                        if m.tapMode { Pill("AUTO", height: 30) { m.send(Event(kind: .auto)) }.explains("Go back to finding the BPM by itself.", m) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DrumCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("DRUM SOUND", help: "Picks which drum the roll pads play. Also on knob K1, or the Q W E R keys.") {
+            HStack(spacing: 10) {
+                ForEach(0..<4, id: \.self) { s in
+                    let sel = m.sound == s
+                    Button { m.pickSound(s) } label: {
+                        VStack(spacing: 6) {
+                            DrumGlyph(kind: s).frame(width: 26, height: 22)
+                            Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold))
+                            Text(m.keyLabel(300 + s)).font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(RoundedRectangle(cornerRadius: 4).stroke(sel ? Color.white.opacity(0.6) : LINE))
+                                .opacity(m.keyLabel(300 + s) == "Not set" ? 0 : 0.8)
+                        }
+                        .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                        .frame(maxWidth: .infinity).frame(height: 86)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(sel ? m.accent : CARD2))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(sel ? m.accent : LINE))
+                    }.buttonStyle(.plain)
+                    .explains("Roll pads will play the \(SOUND_NAMES[s].lowercased()). Shortcut: the \(m.keyLabel(300 + s)) key.", m)
+                }
+            }
+        }
+    }
+}
+
+struct ConnectionsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        let lpd = m.midiDevices.first { Device.of($0) == .lpd }
+        Card("CONNECTIONS", help: "Green means it's working. Without rekordbox the pads still play through your Mac's speakers, at 120 BPM or whatever BPM you type in. No controller? Click the pads or use the keyboard. Test beat plays a built-in loop so you can try the effects too.") {
+            VStack(alignment: .leading, spacing: 10) {
+                Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8 connected" : m.midiDevices.first ?? "No controller (mouse and keys work)")
+                HStack(spacing: 8) {
+                    Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : m.audioText)
+                    if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link).font(.system(size: 13)) }
+                }
+                HStack(spacing: 6) {
+                    Pill(m.demoOn ? "■  Stop" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
+                        .explains("Plays a built-in beat through your Mac's speakers so you can try every pad and knob without rekordbox.", m)
+                    Menu {
+                        ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
+                        Divider()
+                        Button("Practise with your own song…") { m.pickPractice() }
+                    } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 110) }
+                    .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
+                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+                    .explains("Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Type your song's BPM into the box next to it.", m)
+                    HStack(spacing: 0) {
+                        Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
+                        BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 13, width: 40) { m.setDemoBpm($0) }
+                        Button { m.nudgeDemo(1) } label: { Text("+").frame(width: 28, height: 32) }.buttonStyle(.plain)
+                    }
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+                    .explains("Speeds the test beat up or slows it down, like a pitch fader. Click the number to type a BPM. Watch ROLLBOX re-lock to it.", m)
+                }
+                HStack(spacing: 8) {
+                    Button { m.metro.toggle() } label: {
+                        HStack(spacing: 6) { Image(systemName: "metronome.fill"); Text(m.metro ? "Metronome on" : "Metronome") }
+                            .font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
+                            .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                            .padding(.horizontal, 14).frame(height: 30).background(Capsule().fill(m.metro ? m.accent : CARD2)).overlay(Capsule().stroke(LINE))
+                    }.buttonStyle(.plain)
+                    .explains("Metronome: a woodblock click on every beat (higher on beat 1), over the test beat or your track. With the FLX4 it plays only in your headphones.", m)
+                    if m.metro { Slider(value: $m.metroVol, in: 0.05...1).controlSize(.small).frame(width: 110).explains("Metronome volume.", m) }
+                }
+            }
+        }
+    }
+}
+
+struct SimplePadsCard: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("PADS", help: "Hold a pad to play it, let go to stop. Top row: effects. Bottom row: drum rolls using the drum sound you picked. Click ⌄ on any pad to change what it does. Pads match the LPD8: 5 to 8 on top, 1 to 4 below.") {
+            VStack(alignment: .leading, spacing: 12) {
+                RowLabel("EFFECTS", "build up, break down, release")
+                HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
+                HStack {
+                    RowLabel("DRUM ROLLS", "hold to play")
+                    Spacer()
+                    Toggle(isOn: $m.snap) { Text("Snap to beat").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
+                        .toggleStyle(.switch).controlSize(.small)
+                        .explains("Snap to beat ON: a roll waits for the next beat before it starts, so it is always in time. OFF: it starts the instant you hit the pad.", m)
+                    HelpDot("Snap to beat ON: when you hit a roll pad, the roll waits for the next beat, so it always starts in time (like the RMX-1000). OFF: it starts the moment you hit the pad.")
+                    Toggle(isOn: $m.oneRoll) { Text("One roll at a time").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
+                        .toggleStyle(.switch).controlSize(.small).padding(.leading, 10)
+                        .explains("One roll at a time ON: hitting another roll pad while one is playing switches speed smoothly, in time, with no doubled-up hits. Let go and it goes back to the pad you are still holding.", m)
+                    HelpDot("ON: pressing a second roll pad takes over from the first one right where it is, in time, with no overlapping drum hits. Let go of it and the first roll carries on. OFF: each pad press starts its roll fresh.")
+                }.padding(.top, 10)
+                HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
+            }
+        }
+    }
+}
+struct ModePicker: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Picker("", selection: Binding(get: { m.mode }, set: { m.setMode($0) })) { ForEach(PlayMode.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 210)
+    }
+}
 struct QuickBar: View {
     @EnvironmentObject var m: Model
     @State private var more = false
@@ -1014,17 +1206,19 @@ struct PadView: View {
     var height: CGFloat = 124
     @State private var pressed = false
     var body: some View {
-        let on = m.padsOn[i], f = i == 6 ? FX.noise : m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
+        let rmx6 = i == 6 && !m.simple, on = m.padsOn[i], f = rmx6 ? FX.noise : m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Group {
-                    if i < 4 { RollGlyph(fx: f) } else { Image(systemName: i == 6 ? "slider.vertical.3" : f.icon).font(.system(size: 17, weight: .semibold)) }
+                    if i < 4 { RollGlyph(fx: f) } else { Image(systemName: rmx6 ? "slider.vertical.3" : f.icon).font(.system(size: 17, weight: .semibold)) }
                 }.foregroundStyle(on ? txt : m.accent)
                 Spacer()
                 Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.7 : 0.35).lineLimit(1).fixedSize()
                 Menu {
                     if i < 4 {
                         ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
+                    } else if m.simple {
+                        ForEach(FX.groups, id: \.0) { g in Section(g.0) { ForEach(g.1, id: \.self) { c in Button((m.fx(i) == c ? "✓ " : "    ") + c.name) { m.setPad(i, c) } } } }
                     } else if i == 6 {
                         ForEach(0..<4, id: \.self) { k in Button((m.isoMode == k ? "✓ " : "    ") + ISO_MODES[k]) { m.isoMode = k } }
                     } else {
@@ -1035,7 +1229,7 @@ struct PadView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
             }
             Spacer()
-            if i >= 4 { Text(PAD_ROLES[i - 4].uppercased()).font(.system(size: 10, weight: .bold)).tracking(1).opacity(on ? 0.8 : 0.45).padding(.bottom, 2) }
+            if i >= 4 && !m.simple { Text(PAD_ROLES[i - 4].uppercased()).font(.system(size: 10, weight: .bold)).tracking(1).opacity(on ? 0.8 : 0.45).padding(.bottom, 2) }
             Text(m.padName(i)).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             if let alt { Text(alt).font(.system(size: 10, weight: .semibold)).opacity(on ? 0.7 : 0.4).lineLimit(1).padding(.top, 4) }
         }
@@ -1054,7 +1248,7 @@ struct PadView: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { _ in if !pressed { pressed = true; m.on(i, "mouse") } }
             .onEnded { _ in pressed = false; m.off(i, "mouse") })
-        .explains(i == 6 ? "Isolate FX (\(ISO_MODES[m.isoMode])): tap to switch on, then turn K5, K6, K7 to work the low, mid and high. Tap again to switch off." : i == 4 || i == 5 ? "\(m.padName(i)): \(f.help) Tap to switch on, tap again to switch off. K1 sets how strong." : "\(m.padName(i)): \(f.help)", m)
+        .explains(m.simple ? "\(m.padName(i)): \(f.help)" : i == 6 ? "Isolate FX (\(ISO_MODES[m.isoMode])): tap to switch on, then turn K5, K6, K7 to work the low, mid and high. Tap again to switch off." : i == 4 || i == 5 ? "\(m.padName(i)): \(f.help) Tap to switch on, tap again to switch off. K1 sets how strong." : "\(m.padName(i)): \(f.help)", m)
     }
 }
 
@@ -1128,15 +1322,15 @@ struct KnobView: View {
                 .onChanged { g in if start == nil { start = v }; m.setKnob(i, start! - g.translation.height / 180) }
                 .onEnded { _ in start = nil })
             HStack(spacing: 5) {
-                Text(KNOBS[i].name).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(DIM).lineLimit(1).fixedSize()
-                HelpDot(KNOB_HELP[i]).scaleEffect(0.85)
+                Text(m.kdefs[i].name).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(DIM).lineLimit(1).fixedSize()
+                HelpDot(m.khelp[i]).scaleEffect(0.85)
             }
             Text("K\(i + 1)").font(.system(size: 10, weight: .medium)).foregroundStyle(FAINT)
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
-        .explains("K\(i + 1) \(KNOBS[i].name.capitalized): \(KNOB_HELP[i]) Double-click to reset.", m)
+        .onTapGesture(count: 2) { m.setKnob(i, m.kdefs[i].def) }
+        .explains("K\(i + 1) \(m.kdefs[i].name.capitalized): \(m.khelp[i]) Double-click to reset.", m)
     }
 }
 
@@ -1149,9 +1343,11 @@ struct HintBar: View {
                 .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
             Spacer()
             if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(DIM) }
+            if !m.simple {
             Status(ok: !m.midiDevices.isEmpty, text: m.midiDevices.contains { Device.of($0) == .lpd } ? "LPD8" : m.midiDevices.isEmpty ? "No controller" : "Controller")
             Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : "rekordbox")
             if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link) }
+            }
         }
         .font(.system(size: 13))
         .padding(.horizontal, 20).frame(height: 44)
@@ -1322,9 +1518,9 @@ struct SettingsPage: View {
                         }
                     }
                     row("Play screen") {
-                        Picker("", selection: $m.controllerView) { Text("Normal").tag(false); Text("LPD8 model").tag(true) }.pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                        ModePicker()
                     }
-                    note("LPD8 model shows a drawing of your controller with every pad and knob labelled.")
+                    note("Simple: the original ROLLBOX. RMX: everything the RMX-1000 has. LPD8: the RMX layout drawn as your controller.")
                 }.frame(height: 230)
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
                     row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
