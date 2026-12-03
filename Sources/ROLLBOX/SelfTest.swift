@@ -111,10 +111,13 @@ enum SelfTest {
         do {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512), ck = UnsafeMutablePointer<Float>.allocate(capacity: 512)
             e.post(Event(kind: .metro, a: 1, b: 0.5))
-            var clicks = 0, prev: Float = 0, mainPeak: Float = 0
+            var clicks = 0, quiet = 99999, mainPeak: Float = 0 // a click = sound after at least 50 ms of quiet
             for _ in 0..<(6 * 44100 / 512) {
                 e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512, clickOut: ck)
-                for i in 0..<512 { if abs(ck[i]) > 0.05 && prev <= 0.05 { clicks += 1 }; prev = abs(ck[i]) > 0.05 ? 1 : 0; mainPeak = max(mainPeak, abs(oL[i])) }
+                for i in 0..<512 {
+                    if abs(ck[i]) > 0.02 { if quiet > 2205 { clicks += 1 }; quiet = 0 } else { quiet += 1 }
+                    mainPeak = max(mainPeak, abs(oL[i]))
+                }
             }
             expect((11...13).contains(clicks) && mainPeak == 0, "metronome clicks once per beat in the headphones only (\(clicks) clicks in 6 s at 120 BPM)")
         }
