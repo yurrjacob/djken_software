@@ -1,51 +1,82 @@
 import Foundation
 import CoreMIDI
 
-// Listens to every MIDI input (the LPD8 and anything else). Calls back on the CoreMIDI thread.
+// Which kind of controller a message came from. Keeps LPD8 and FLX4 mappings apart.
+enum Device: String { case lpd, ddj, other
+    static func of(_ name: String) -> Device {
+        let n = name.lowercased()
+        return n.contains("lpd") ? .lpd : (n.contains("ddj") || n.contains("xdj") || n.contains("flx")) ? .ddj : .other
+    }
+    var label: String { self == .lpd ? "LPD8" : self == .ddj ? "FLX4" : "MIDI" }
+}
+
+// Listens to every MIDI input and can light the LPD8's pads. Callbacks arrive on the CoreMIDI thread.
 final class MIDIIn {
-    var onNote: ((_ note: Int, _ on: Bool) -> Void)?
-    var onCC: ((_ cc: Int, _ value: Int) -> Void)?
+    var onNote: ((_ dev: Device, _ ch: Int, _ note: Int, _ on: Bool) -> Void)?
+    var onCC: ((_ dev: Device, _ ch: Int, _ cc: Int, _ value: Int) -> Void)?
     var onClock: ((_ bpm: Double) -> Void)?
     var onDevices: (([String]) -> Void)?
-    private var client = MIDIClientRef(), port = MIDIPortRef()
+    private var client = MIDIClientRef(), port = MIDIPortRef(), outPort = MIDIPortRef()
+    private var sources: [Int: Device] = [:]
     private var clock: [UInt64] = [], lastClock: UInt64 = 0
+    var lpdChannel = 0 // learned from what the LPD8 sends, used to light its pads
 
     func start() {
         MIDIClientCreateWithBlock("ROLLBOX" as CFString, &client) { [weak self] _ in DispatchQueue.main.async { self?.connectAll() } }
-        MIDIInputPortCreateWithBlock(client, "in" as CFString, &port) { [weak self] list, _ in
+        MIDIInputPortCreateWithBlock(client, "in" as CFString, &port) { [weak self] list, ref in
             guard let self else { return }
+            let dev = self.sources[Int(bitPattern: ref)] ?? .other
             for p in list.unsafeSequence() {
                 let len = Int(p.pointee.length)
-                withUnsafeBytes(of: p.pointee.data) { raw in self.parse(Array(raw.prefix(len)), p.pointee.timeStamp) }
+                withUnsafeBytes(of: p.pointee.data) { raw in self.parse(Array(raw.prefix(len)), p.pointee.timeStamp, dev) }
             }
         }
+        MIDIOutputPortCreate(client, "out" as CFString, &outPort)
         connectAll()
+    }
+    private func name(_ obj: MIDIObjectRef) -> String {
+        var s: Unmanaged<CFString>?
+        return MIDIObjectGetStringProperty(obj, kMIDIPropertyDisplayName, &s) == noErr ? (s?.takeRetainedValue() as String?) ?? "" : ""
     }
     private func connectAll() {
         var names: [String] = []
         for i in 0..<MIDIGetNumberOfSources() {
-            let src = MIDIGetSource(i)
-            MIDIPortConnectSource(port, src, nil)
-            var name: Unmanaged<CFString>?
-            if MIDIObjectGetStringProperty(src, kMIDIPropertyDisplayName, &name) == noErr, let n = name?.takeRetainedValue() { names.append(n as String) }
+            let src = MIDIGetSource(i), n = name(src)
+            sources[i + 1] = Device.of(n)
+            MIDIPortConnectSource(port, src, UnsafeMutableRawPointer(bitPattern: i + 1))
+            names.append(n)
         }
         onDevices?(names)
     }
-    private func parse(_ b: [UInt8], _ ts: MIDITimeStamp) {
+
+    // pad light on the LPD8: echo the pad's note back (harmless if the controller ignores it)
+    func light(note: Int, on: Bool) {
+        var dest: MIDIEndpointRef?
+        for i in 0..<MIDIGetNumberOfDestinations() where Device.of(name(MIDIGetDestination(i))) == .lpd { dest = MIDIGetDestination(i); break }
+        guard let dest else { return }
+        let bytes: [UInt8] = [UInt8((on ? 0x90 : 0x80) | (lpdChannel & 0x0F)), UInt8(note & 0x7F), on ? 127 : 0]
+        var list = MIDIPacketList()
+        let p = MIDIPacketListInit(&list)
+        _ = MIDIPacketListAdd(&list, MemoryLayout<MIDIPacketList>.size, p, 0, bytes.count, bytes)
+        MIDISend(outPort, dest, &list)
+    }
+
+    private func parse(_ b: [UInt8], _ ts: MIDITimeStamp, _ dev: Device) {
         var i = 0
         while i < b.count {
             let st = b[i]
             if st == 0xF8 { tick(ts); i += 1; continue }
             if st >= 0xF0 { i += 1; continue }
             guard st & 0x80 != 0, i + 1 < b.count else { i += 1; continue }
-            let type = st & 0xF0, d1 = Int(b[i + 1])
+            let type = st & 0xF0, ch = Int(st & 0x0F), d1 = Int(b[i + 1])
             if type == 0xC0 || type == 0xD0 { i += 2; continue }
             guard i + 2 < b.count else { break }
             let d2 = Int(b[i + 2])
+            if dev == .lpd { lpdChannel = ch }
             switch type {
-            case 0x90: onNote?(d1, d2 > 0)
-            case 0x80: onNote?(d1, false)
-            case 0xB0: onCC?(d1, d2)
+            case 0x90: onNote?(dev, ch, d1, d2 > 0)
+            case 0x80: onNote?(dev, ch, d1, false)
+            case 0xB0: onCC?(dev, ch, d1, d2)
             default: break
             }
             i += 3

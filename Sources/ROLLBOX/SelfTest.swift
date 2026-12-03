@@ -41,11 +41,14 @@ enum SelfTest {
         expect(a.hits.count >= 7 && errs.dropFirst().allSatisfy { $0 < 10 }, "roll 1/4 hits land on the kicks (\(errs.map { Int($0) }) ms)")
         let (b, _) = render(25, 124, 128, changeAt: 10, events: [])
         expect(abs(b.bpm - 128) < 0.2 && b.locked, "follows a tempo change to 128 (got \(b.bpm))")
-        let all: [FX] = [.hpfecho, .lpfecho, .crushecho, .noise, .trem, .riser, .pitch, .r8, .delay, .spiral, .dub, .reverb, .shimmer]
+        let all: [FX] = [.hpfecho, .lpfecho, .crushecho, .noise, .trem, .riser, .pitch, .r8, .delay, .spiral, .dub, .reverb, .shimmer, .horn, .siren, .laser, .rewind]
         var evs = all.map { (4.0, Event(kind: .padOn, id: $0.rawValue)) }
         evs += [0, 3, 4, 5].map { (4.0, Event(kind: .knob, id: $0, a: 1)) }; evs.append((4.0, Event(kind: .knob, id: 6, a: 0.9)))
         let (c, _) = render(14, 126, 126, changeAt: 99, events: evs)
         expect(!c.nan && c.peak <= 1, "every effect at once stays clean (peak \(c.peak))")
+        let (d, _) = render(10, 124, 124, changeAt: 99, events: [(4, Event(kind: .padOn, id: FX.brake.rawValue)), (6, Event(kind: .padOff, id: FX.brake.rawValue)),
+                                                                 (7, Event(kind: .padOn, id: FX.rewind.rawValue)), (9, Event(kind: .padOff, id: FX.rewind.rawValue))])
+        expect(!d.nan && d.peak <= 1, "brake and rewind stay clean (peak \(d.peak))")
         return ok
     }
 }
