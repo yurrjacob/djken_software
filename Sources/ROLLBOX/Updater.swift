@@ -10,7 +10,7 @@ final class Updater: ObservableObject {
     let current = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0
     var versionText: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
     private var url: URL?
-    private let api = URL(string: "https://api.github.com/repos/yurrjacob/djken_software/releases/latest")!
+    private let api = URL(string: "https://api.github.com/repos/yurrjacob/rollbox/releases/latest")!
     private var timer: Timer?
 
     func startChecking() {
