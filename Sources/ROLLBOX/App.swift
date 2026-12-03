@@ -839,12 +839,6 @@ struct TempoCard: View {
                     }
                     HStack(spacing: 8) {
                         ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 3).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 22, height: 8) }
-                        Button { m.metro.toggle() } label: {
-                            Image(systemName: "metronome.fill").font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
-                                .frame(width: 30, height: 22).background(Capsule().fill(m.metro ? m.accent : CARD2)).overlay(Capsule().stroke(LINE))
-                        }.buttonStyle(.plain).padding(.leading, 4)
-                        .explains("Metronome: a click on every beat (higher on beat 1). During a set it plays only in your headphones, never on the speakers.", m)
                     }
                     HStack(spacing: 6) {
                         Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
@@ -984,6 +978,16 @@ struct ConnectionsCard: View {
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                     .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
                     .explains("Speeds the test beat up or slows it down, like a pitch fader. Click the number to type a BPM. Watch ROLLBOX re-lock to it.", m)
+                }
+                HStack(spacing: 8) {
+                    Button { m.metro.toggle() } label: {
+                        HStack(spacing: 6) { Image(systemName: "metronome.fill"); Text(m.metro ? "Metronome on" : "Metronome") }
+                            .font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
+                            .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                            .padding(.horizontal, 14).frame(height: 30).background(Capsule().fill(m.metro ? m.accent : CARD2)).overlay(Capsule().stroke(LINE))
+                    }.buttonStyle(.plain)
+                    .explains("Metronome: a woodblock click on every beat (higher on beat 1), over the test beat or your track. With the FLX4 it plays only in your headphones.", m)
+                    if m.metro { Slider(value: $m.metroVol, in: 0.05...1).controlSize(.small).frame(width: 110).explains("Metronome volume.", m) }
                 }
             }
         }
