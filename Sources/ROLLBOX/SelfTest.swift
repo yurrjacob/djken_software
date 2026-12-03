@@ -107,6 +107,17 @@ enum SelfTest {
             for _ in 0..<(10 * 44100 / 512) { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512); for i in 0..<512 { peak = max(peak, abs(oL[i])) } }
             expect(peak == 0, "silence in, nothing switched on: total silence out at max Space (peak \(peak))")
         }
+        // metronome: one click per beat into the headphone buffer, nothing added to the main output
+        do {
+            let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512), ck = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+            e.post(Event(kind: .metro, a: 1, b: 0.5))
+            var clicks = 0, prev: Float = 0, mainPeak: Float = 0
+            for _ in 0..<(6 * 44100 / 512) {
+                e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512, clickOut: ck)
+                for i in 0..<512 { if abs(ck[i]) > 0.05 && prev <= 0.05 { clicks += 1 }; prev = abs(ck[i]) > 0.05 ? 1 : 0; mainPeak = max(mainPeak, abs(oL[i])) }
+            }
+            expect((11...13).contains(clicks) && mainPeak == 0, "metronome clicks once per beat in the headphones only (\(clicks) clicks in 6 s at 120 BPM)")
+        }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)

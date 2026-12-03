@@ -21,6 +21,7 @@ final class AudioIO {
     private let scratchR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private let outL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private let outR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+    private let clickBuf = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private var skipInputBuffers = 0
 
     // Call every couple of seconds: attaches when rekordbox starts playing audio, re-attaches if it changes device.
@@ -91,11 +92,13 @@ final class AudioIO {
             if i < tapFrames, let t = tapBuf { scratchL[i] = t[i * tch]; scratchR[i] = tch > 1 ? t[i * tch + 1] : t[i * tch] }
             else { scratchL[i] = 0; scratchR[i] = 0 }
         }
-        eng.process(inL: scratchL, inR: scratchR, outL: outL, outR: outR, frames: frames, hostMicros: hostTime > 0 ? LinkClock.micros(hostTime: hostTime) : nil)
+        let phones = och >= 4 // the FLX4 has headphones on 3/4: the click goes there only
+        eng.process(inL: scratchL, inR: scratchR, outL: outL, outR: outR, frames: frames, hostMicros: hostTime > 0 ? LinkClock.micros(hostTime: hostTime) : nil, clickOut: phones ? clickBuf : nil)
         for i in 0..<frames {
             outBuf[i * och] = outL[i]
             if och > 1 { outBuf[i * och + 1] = outR[i] }
             if och > 2, let t = tapBuf, i < tapFrames { for c in 2..<min(och, tch) { outBuf[i * och + c] = t[i * tch + c] } } // cue passes through
+            if phones { outBuf[i * och + 2] += clickBuf[i]; outBuf[i * och + 3] += clickBuf[i] }
         }
     }
 
