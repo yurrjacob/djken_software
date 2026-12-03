@@ -262,7 +262,7 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -358,6 +358,7 @@ final class Engine {
         case .tap: tap(lat: e.a)
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
+        case .setBpm: let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
         case .none: break
         }
     }

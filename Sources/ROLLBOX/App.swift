@@ -206,7 +206,9 @@ final class Model: ObservableObject {
         demoStyle = st; demoBpm = st.bpm
         if demoOn { demo.stop(); demoOn = false; toggleDemo() }
     }
-    func nudgeDemo(_ d: Double) { demoBpm = min(180, max(70, demoBpm + d)); demo.rate = demoBpm / demoStyle.bpm }
+    func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
+    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoStyle.bpm }
+    func setBpm(_ b: Double) { send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
 
     // recordings live in Music/ROLLBOX; the Recordings page lists and plays them
     var recDir: URL { FileManager.default.urls(for: .musicDirectory, in: .userDomainMask)[0].appendingPathComponent("ROLLBOX") }
@@ -245,7 +247,7 @@ final class Model: ObservableObject {
         let showing = e.locked || e.tapMode || e.clockBpm > 0
         if showing || bpmText != "···" { bpmText = String(format: "%.1f", e.bpm) }
         tapMode = e.tapMode; locked = showing
-        stateText = e.tapMode ? "TAPPED" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
+        stateText = e.tapMode ? "SET BY HAND" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
         let b = e.statBeat, f = b - b.rounded(.down)
         beat = f < 0.4 ? ((Int(b.rounded(.down)) % 4) + 4) % 4 : -1
         if e.pkIn > 0.003 { lastSound = Date() }; e.pkIn = 0
@@ -620,6 +622,33 @@ struct Logo: View {
     }
 }
 
+// a number you can click to type a new BPM; Enter sets it, Esc cancels
+struct BpmField: View {
+    let text: String, size: CGFloat, width: CGFloat, onSet: (Double) -> Void
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    var body: some View {
+        Group {
+            if editing {
+                TextField("", text: $draft)
+                    .textFieldStyle(.plain).focused($focused)
+                    .onSubmit { if let v = Double(draft.replacingOccurrences(of: ",", with: ".")) { onSet(v) }; editing = false }
+                    .onExitCommand { editing = false }
+                    .onChange(of: focused) { _, f in if !f { editing = false } }
+                    .padding(.horizontal, 4)
+                    .background(RoundedRectangle(cornerRadius: size * 0.15).stroke(Color.white.opacity(0.35)))
+            } else {
+                Text(text).foregroundStyle(text == "···" ? FAINT : .white)
+                    .onTapGesture { draft = text == "···" ? "" : text; editing = true; DispatchQueue.main.async { focused = true } }
+                    .help("Click to type a BPM")
+            }
+        }
+        .font(.system(size: size, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(.white)
+        .frame(width: width, alignment: size > 20 ? .leading : .center)
+    }
+}
+
 struct Pill: View {
     let title: String, fill: Color?, text: Color, height: CGFloat, action: () -> Void
     init(_ t: String, fill: Color? = nil, text: Color = .white, height: CGFloat = 36, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.height = height; self.action = action }
@@ -654,10 +683,10 @@ struct PlayPage: View {
 struct TempoCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card("TEMPO", help: "ROLLBOX listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong, TAP along to the beat, or press ÷2 or ×2.") {
+        Card("TEMPO", help: "ROLLBOX listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
             HStack(alignment: .center, spacing: 22) {
-                Text(m.bpmText).font(.system(size: 54, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(m.bpmText == "···" ? FAINT : .white).frame(width: 150, alignment: .leading)
+                BpmField(text: m.bpmText, size: 54, width: 150) { m.setBpm($0) }
+                    .explains("Click the BPM to type it in yourself (60 to 200). Press AUTO to go back to finding it automatically.", m)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
                         Circle().fill(m.locked ? OK : Color.orange).frame(width: 8, height: 8)
@@ -725,12 +754,12 @@ struct ConnectionsCard: View {
                     .explains("Pick the style of test beat: House, Tech House, Hip-Hop or EDM.", m)
                     HStack(spacing: 0) {
                         Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
-                        Text("\(Int(m.demoBpm))").font(.system(size: 13, weight: .semibold)).monospacedDigit().frame(width: 32)
+                        BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 13, width: 40) { m.setDemoBpm($0) }
                         Button { m.nudgeDemo(1) } label: { Text("+").frame(width: 28, height: 32) }.buttonStyle(.plain)
                     }
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                     .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                    .explains("Speeds the test beat up or slows it down, like a pitch fader. Watch ROLLBOX re-lock to the new BPM.", m)
+                    .explains("Speeds the test beat up or slows it down, like a pitch fader. Click the number to type a BPM. Watch ROLLBOX re-lock to it.", m)
                 }
             }
         }
