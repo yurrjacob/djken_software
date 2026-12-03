@@ -121,6 +121,65 @@ enum SelfTest {
             }
             expect((11...13).contains(clicks) && mainPeak == 0, "metronome clicks once per beat in the headphones only (\(clicks) clicks in 6 s at 120 BPM)")
         }
+        // ---- RMX sections ----
+        func run(_ e: Engine, _ secs: Double, input: (Int) -> Float = { _ in 0 }) -> (peak: Float, lowRMS: Float) {
+            let oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512), inB = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+            var peak: Float = 0, acc: Float = 0, cnt = 0
+            for blk in 0..<Int(secs * 44100 / 512) {
+                for i in 0..<512 { inB[i] = input(blk * 512 + i) }
+                e.process(inL: inB, inR: inB, outL: oL, outR: oR, frames: 512)
+                for i in 0..<512 { peak = max(peak, abs(oL[i])); if blk > Int(secs * 44100 / 512) / 2 { acc += oL[i] * oL[i]; cnt += 1 } }
+            }
+            return (peak, (acc / Float(max(cnt, 1))).squareRoot())
+        }
+        let bass: (Int) -> Float = { Float(sin(2 * Double.pi * 60 * Double($0) / 44100)) * 0.5 }
+        do { // Isolator: LOW all the way left kills the bass
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .isoOn, a: 1)); e.post(Event(kind: .isoMode, id: 0)); e.post(Event(kind: .isoKnob, id: 0, a: -1))
+            let dry = run(Engine(sampleRate: 44100), 2, input: bass).lowRMS, cut = run(e, 2, input: bass).lowRMS
+            expect(cut < dry * 0.1, "Isolate: LOW fully left kills the bass (\(Int(cut / dry * 100))% left)")
+        }
+        do { // Isolate DRIVE stays clean (no NaN, no clipping past the limiter)
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .isoOn, a: 1)); e.post(Event(kind: .isoMode, id: 3)); for b in 0..<3 { e.post(Event(kind: .isoKnob, id: b, a: 1)) }
+            let r = run(e, 2, input: bass); expect(r.peak <= 1 && r.peak.isFinite, "Isolate: DRIVE on every band stays clean (peak \(r.peak))")
+        }
+        for mode in 1...3 { // every Isolate mode, both directions, stays clean
+            for dir in [-1.0, 1.0] {
+                let e = Engine(sampleRate: 44100); e.post(Event(kind: .isoOn, a: 1)); e.post(Event(kind: .isoMode, id: mode)); for b in 0..<3 { e.post(Event(kind: .isoKnob, id: b, a: dir)) }
+                let r = run(e, 2, input: bass); expect(r.peak <= 1 && r.peak.isFinite, "Isolate mode \(mode) \(dir < 0 ? "left" : "right") stays clean")
+            }
+        }
+        do { // FX SOURCE: input off means the echo gets nothing, but the song still plays
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .fxSrc, a: 0, b: 0)); e.post(Event(kind: .padOn, id: FX.hpfecho.rawValue))
+            _ = run(e, 1, input: bass); expect(e.hpf.ol == 0 && e.hpf.or == 0, "FX SOURCE input off: HPF Echo hears nothing")
+        }
+        expect(after([(.r4, true)]).rolling, "roll starts")
+        do { // HOLD keeps the roll going after the pad is let go
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .xHold, a: 1)); e.post(Event(kind: .padOn, id: FX.r4.rawValue)); _ = run(e, 0.5)
+            e.post(Event(kind: .padOff, id: FX.r4.rawValue)); _ = run(e, 0.5); expect(e.rolling, "HOLD keeps rolling after the pad is let go")
+            e.post(Event(kind: .xHold, a: 0)); _ = run(e, 0.1); expect(!e.rolling, "HOLD off stops the held roll")
+        }
+        do { // DIVIDE ROLL: twice as fast after a bar
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .divide, a: 1)); e.post(Event(kind: .padOn, id: FX.r4.rawValue)); _ = run(e, 3)
+            expect(e.rollDiv <= 0.5, "DIVIDE ROLL speeds up after a bar (now 1/\(Int(1 / e.rollDiv * 4)))")
+        }
+        do { // MUTE: roll running, nothing heard
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .xMute, a: 1)); e.post(Event(kind: .padOn, id: FX.r8.rawValue))
+            expect(run(e, 2).peak == 0, "MUTE silences the X-PAD")
+        }
+        do { // BANK B plays its own kit
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .bank, a: 1)); _ = run(e, 0.05); expect(e.kitBuf(0) == 10 && e.drums[10].count > 1000, "BANK B uses the second kit")
+        }
+        do { // OVERDUB records a tap into the loop and plays it back next bar; DELETE clears it
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .overdub, a: 1)); _ = run(e, 0.3)
+            e.post(Event(kind: .tapDrum, id: 0)); _ = run(e, 0.1)
+            expect(e.pattern.contains { $0 != 0 }, "OVERDUB stores the tapped drum in the loop")
+            let later = run(e, 2.5).peak; expect(later > 0.1, "OVERDUB plays it back on the next bar")
+            e.post(Event(kind: .odClear)); _ = run(e, 0.05); expect(!e.pattern.contains { $0 != 0 }, "DELETE clears the loop")
+        }
+        do { // RELEASE lever half way: the brake slows to half speed, not a full stop
+            let e = Engine(sampleRate: 44100); e.post(Event(kind: .relAmt, a: 0.5)); e.post(Event(kind: .padOn, id: FX.brake.rawValue))
+            _ = run(e, 2, input: bass); expect(abs(e.tapeRate - 0.5) < 0.05, "RELEASE lever half way: Vinyl Brake slows to half speed (\(e.tapeRate))")
+        }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)

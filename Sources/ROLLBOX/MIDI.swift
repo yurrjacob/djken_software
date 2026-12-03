@@ -15,6 +15,7 @@ final class MIDIIn {
     var onNote: ((_ dev: Device, _ ch: Int, _ note: Int, _ on: Bool) -> Void)?
     var onCC: ((_ dev: Device, _ ch: Int, _ cc: Int, _ value: Int) -> Void)?
     var onClock: ((_ bpm: Double) -> Void)?
+    var onProgram: ((_ dev: Device, _ value: Int) -> Void)? // LPD8 in PROG CHNG mode: each pad sends a program number
     var onDevices: (([String]) -> Void)?
     private var client = MIDIClientRef(), port = MIDIPortRef(), outPort = MIDIPortRef()
     private var sources: [Int: Device] = [:]
@@ -69,7 +70,8 @@ final class MIDIIn {
             if st >= 0xF0 { i += 1; continue }
             guard st & 0x80 != 0, i + 1 < b.count else { i += 1; continue }
             let type = st & 0xF0, ch = Int(st & 0x0F), d1 = Int(b[i + 1])
-            if type == 0xC0 || type == 0xD0 { i += 2; continue }
+            if type == 0xC0 { onProgram?(dev, d1); i += 2; continue }
+            if type == 0xD0 { i += 2; continue }
             guard i + 2 < b.count else { break }
             let d2 = Int(b[i + 2])
             if dev == .lpd { lpdChannel = ch }

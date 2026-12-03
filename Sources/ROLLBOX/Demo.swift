@@ -14,10 +14,13 @@ final class DemoPlayer {
     private let outR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
 
     // style nil: no beat, just the pads (silence goes in)
+    var outputRate: Double { let r = av.outputNode.outputFormat(forBus: 0).sampleRate; return r > 0 ? r : 48000 }
+    func start(loop custom: [Float]) throws -> Engine { pendingLoop = custom; defer { pendingLoop = nil }; return try start(nil) }
+    private var pendingLoop: [Float]?
     func start(_ style: BeatStyle?) throws -> Engine {
         let sr = av.outputNode.outputFormat(forBus: 0).sampleRate > 0 ? av.outputNode.outputFormat(forBus: 0).sampleRate : 48000
         let eng = Engine(sampleRate: sr); engine = eng
-        loop = style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
+        loop = pendingLoop ?? style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
         let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
         let n = AVAudioSourceNode(format: fmt) { [unowned self] _, ts, count, abl in
             let frames = min(8192, Int(count)), bufs = UnsafeMutableAudioBufferListPointer(abl)

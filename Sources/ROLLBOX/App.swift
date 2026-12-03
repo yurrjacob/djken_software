@@ -42,6 +42,13 @@ enum Snapshot {
                     try? png.write(to: URL(fileURLWithPath: "\(dir)/\(t.rawValue)-\(w)x\(h).png"))
                 }
             }
+            m.tab = .play; m.controllerView = true
+            let v = ContentView().environmentObject(m).environmentObject(m.updater).frame(width: CGFloat(w), height: CGFloat(h)).preferredColorScheme(.dark)
+            let r = ImageRenderer(content: v); r.scale = 1
+            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: "\(dir)/LPD8-\(w)x\(h).png"))
+            }
+            m.controllerView = false
         }
     }
 }
@@ -49,30 +56,35 @@ enum Snapshot {
 // MARK: - Constants
 
 let SOUND_NAMES = ["Kick", "Snare", "Clap", "Hi-Hat"]
-struct KnobDef { let name: String; let def: Double; let eng: Int? }
-let KNOBS = [KnobDef(name: "SOUND", def: 0.375, eng: nil), KnobDef(name: "PITCH", def: 0.5, eng: 1), KnobDef(name: "DRUMS", def: 0.8, eng: 0),
-             KnobDef(name: "FILTER", def: 0.5, eng: 6), KnobDef(name: "FX LEVEL", def: 0.6, eng: 4), KnobDef(name: "TIME", def: 0.4, eng: 2),
-             KnobDef(name: "FEEDBACK", def: 0.55, eng: 3), KnobDef(name: "SPACE", def: 0.5, eng: 5)]
+struct KnobDef { let name: String; let def: Double; let eng: Int?; var iso: Int? = nil }
+// LPD8 knobs, laid out like the RMX: top row Scene FX + pitch, bottom row Isolate + drum level
+let KNOBS = [KnobDef(name: "SCENE", def: 0.6, eng: 4), KnobDef(name: "SUB 1", def: 0.4, eng: 2), KnobDef(name: "SUB 2", def: 0.55, eng: 3),
+             KnobDef(name: "PITCH", def: 0.5, eng: 1), KnobDef(name: "LOW", def: 0.5, eng: nil, iso: 0), KnobDef(name: "MID", def: 0.5, eng: nil, iso: 1),
+             KnobDef(name: "HI", def: 0.5, eng: nil, iso: 2), KnobDef(name: "X-PAD LEVEL", def: 0.8, eng: 0)]
 let KNOB_HELP = [
-    "Picks which drum the roll pads play: Kick, Snare, Clap or Hi-Hat.",
+    "Scene FX amount, like the big RMX knob: how strong the Build Up and Break Down effects are.",
+    "Scene FX sub parameter 1: how far apart the echo repeats are, in beats.",
+    "Scene FX sub parameter 2: how long the echoes and reverbs last.",
     "Makes the drums higher or lower. 0 is normal.",
+    "Isolate FX on the bass. Left and right of the middle do the two halves of the Isolate mode (e.g. Cut / Add). Middle is off.",
+    "Isolate FX on the mids (vocals, synths). Left and right do the two halves of the Isolate mode.",
+    "Isolate FX on the highs (hats, cymbals). Left and right do the two halves of the Isolate mode.",
     "How loud the drum rolls are.",
-    "A DJ filter on the whole mix. Turn left for muffled (no highs), right for thin (no bass). Middle is off.",
-    "How loud the effects are: echoes, reverb, horn, siren and so on.",
-    "How far apart the echo repeats are, in beats. 1/2 is the classic.",
-    "How many times the echo repeats before fading. Turn it up for long tails.",
-    "How big the reverb sounds. Higher means a bigger room and a longer tail.",
 ]
+let ISO_MODES = ["Isolator", "Cut / Add", "Trans / Roll", "Gate / Drive"]
+let ISO_SIDES = [("KILL", "BOOST"), ("CUT", "ADD"), ("TRANS", "ROLL"), ("GATE", "DRIVE")]
+let PAD_ROLES = ["Build Up", "Break Down", "Isolate", "Release"] // pads 5-8
 let COLORS = ["#9d5cff", "#ff6a1f", "#22d3ee", "#ff4fa3", "#3ddc97", "#ff4d5e", "#facc15", "#f2f2f4"]
 
 // Things a control can do. Stored as numbers: pads 0-7, knobs 100-107, tap 200, sounds 300-303.
 enum Target {
     static func name(_ t: Int) -> String {
         switch t {
-        case 0..<8: return "Pad \(t + 1)"
+        case 0..<4: return "Pad \(t + 1)"
+        case 4..<8: return "Pad \(t + 1) · \(PAD_ROLES[t - 4])"
         case 100..<108: return "Knob \(t - 99)"
         case 200: return "Tap tempo"
-        default: return "Pick \(SOUND_NAMES[t - 300])"
+        default: return "\(SOUND_NAMES[t - 300])"
         }
     }
     static func does(_ t: Int, _ m: Model) -> String {
@@ -80,7 +92,7 @@ enum Target {
         case 0..<8: return m.padName(t)
         case 100..<108: return KNOBS[t - 100].name.capitalized
         case 200: return "Sets the BPM by hand"
-        default: return "Drum sound for rolls"
+        default: return "Plays it and makes it the roll sound"
         }
     }
     static let all = Array(0..<8) + Array(100..<108) + [200, 300, 301, 302, 303]
@@ -105,6 +117,23 @@ final class Model: ObservableObject {
     @Published var slots: [FX]
     @Published var rolls: [FX]
     @Published var hint = ""
+    // RMX sections
+    @Published var drumSound: Int { didSet { UserDefaults.standard.set(drumSound, forKey: "drumSound") } }
+    @Published var buildOn = false
+    @Published var breakOn = false
+    @Published var isoActive = false
+    @Published var isoMode: Int { didSet { UserDefaults.standard.set(isoMode, forKey: "isoMode"); send(Event(kind: .isoMode, id: isoMode)) } }
+    @Published var xHold = false { didSet { send(Event(kind: .xHold, a: xHold ? 1 : 0)) } }
+    @Published var xMute = false { didSet { send(Event(kind: .xMute, a: xMute ? 1 : 0)) } }
+    @Published var bankB = false { didSet { send(Event(kind: .bank, a: bankB ? 1 : 0)) } }
+    @Published var overdub = false { didSet { send(Event(kind: .overdub, a: overdub ? 1 : 0)) } }
+    @Published var divide = false { didSet { send(Event(kind: .divide, a: divide ? 1 : 0)) } }
+    @Published var fxSong = true { didSet { pushSource() } }
+    @Published var fxDrums = false { didSet { pushSource() } }
+    @Published var uiLocked = false
+    @Published var controllerView: Bool = UserDefaults.standard.bool(forKey: "controllerView") { didSet { UserDefaults.standard.set(controllerView, forKey: "controllerView") } }
+    @Published var practiceName: String? = nil
+    private var practiceLoop: [Float]? = nil
     @Published var audioText = "Open rekordbox"
     @Published var audioOK = false
     @Published var audioSilent = false
@@ -146,17 +175,21 @@ final class Model: ObservableObject {
     private var recFile: AVAudioFile?, recRead = 0
 
     var accent: Color { Color(hex: accentHex) }
-    var sound: Int { min(3, Int(knobs[0] * 4)) }
+    var sound: Int { drumSound }
 
     // stay fully awake while another app (rekordbox) is in front: no App Nap, so LPD8 presses are never delayed
     private let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
                                                               reason: "Live audio effects for rekordbox")
     init() {
         let d = UserDefaults.standard
-        knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
+        knobs = (d.array(forKey: "knobs-rmx") as? [Double]) ?? KNOBS.map(\.def)
+        drumSound = d.object(forKey: "drumSound") as? Int ?? 1
+        isoMode = d.object(forKey: "isoMode") as? Int ?? 0
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
-        let rmxDefaults: [FX] = [.riser, .delay, .hpfecho, .brake]
-        slots = saved.count == 4 ? zip(saved, rmxDefaults).map { FX.rmx.contains($0) ? $0 : $1 } : rmxDefaults // anything not on an RMX-1000 goes back to the default
+        // pads 5-8 have fixed RMX roles; slots hold the chosen effect for each: [Build Up, Break Down, (Isolate), Release]
+        let rmxDefaults: [FX] = [.riser, .hpfecho, .noise, .echoout]
+        let ok: [Set<FX>] = [Set(FX.groups[0].1), Set(FX.groups[1].1), [.noise], Set(FX.groups[2].1)]
+        slots = (0..<4).map { i in saved.count == 4 && ok[i].contains(saved[i]) ? saved[i] : rmxDefaults[i] }
         let savedRolls = ((d.array(forKey: "rolls") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
         rolls = savedRolls.count == 4 ? savedRolls.map { $0 == .r32 ? .r16 : $0 } : [.r1, .r2, .r4, .r8]
         midiMap = ((d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]).filter { $0.key.contains(":") } // drop the old format
@@ -175,6 +208,7 @@ final class Model: ObservableObject {
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
         midi.onCC = { [weak self] dev, ch, c, v in DispatchQueue.main.async { self?.midiCC(dev, ch, c, v) } }
         midi.onClock = { [weak self] b in DispatchQueue.main.async { self?.lastClock = Date(); self?.clockOn = true; self?.send(Event(kind: .clock, a: b)) } }
+        midi.onProgram = { [weak self] dev, v in DispatchQueue.main.async { self?.programPad(dev, v) } }
         midi.onDevices = { [weak self] names in DispatchQueue.main.async {
             if let old = self?.midiDevices, old != names { self?.releaseAll { !$0.hasPrefix("key-") && $0 != "mouse" } } // a controller came or went: nothing stays stuck on
             self?.midiDevices = names
@@ -201,8 +235,11 @@ final class Model: ObservableObject {
         a.schedule(deadline: .now() + 1, repeating: 1); a.setEventHandler { t.analyze() }; a.resume(); analysis = a
         for i in 0..<8 { sendKnob(i) }
         send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0)); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)); pushMetro()
+        send(Event(kind: .drum, id: drumSound)); send(Event(kind: .isoMode, id: isoMode)); send(Event(kind: .isoOn, a: isoActive ? 1 : 0)); pushSource()
+        send(Event(kind: .xHold, a: xHold ? 1 : 0)); send(Event(kind: .xMute, a: xMute ? 1 : 0)); send(Event(kind: .bank, a: bankB ? 1 : 0)); send(Event(kind: .overdub, a: overdub ? 1 : 0)); send(Event(kind: .divide, a: divide ? 1 : 0))
+        if buildOn { send(Event(kind: .padOn, id: buildFX.rawValue)) }; if breakOn { send(Event(kind: .padOn, id: breakFX.rawValue)) }
         bpmText = "···"; lastSound = Date()
-        for i in 0..<8 where !held[i].isEmpty { send(Event(kind: .padOn, id: fx(i).rawValue)) } // keep held pads going on the new sound source
+        for i in 0..<4 where !held[i].isEmpty { send(Event(kind: .padOn, id: fx(i).rawValue)) } // keep held pads going on the new sound source
         if recording { recRead = e.recW; send(Event(kind: .rec, a: 1)) } // and keep recording without a glitch
         for k in 0..<4 where !ownPaths[k].isEmpty { if let b = Model.decode(URL(fileURLWithPath: ownPaths[k]), sr: Double(e.sr)) { e.setOwn(k, b) } }
     }
@@ -228,16 +265,24 @@ final class Model: ObservableObject {
             demo.stop(); demoOn = false; engine = nil; pollAudio()
         } else {
             io.stop(); if idleOn { demo.stop(); idleOn = false }
-            do { attach(try demo.start(demoStyle)); demo.rate = demoBpm / demoStyle.bpm; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
+            do { attach(try practiceLoop.map { try demo.start(loop: $0) } ?? demo.start(demoStyle)); demo.rate = demoBpm / demoStyle.bpm; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
             catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
     }
     func setDemoStyle(_ st: BeatStyle) {
+        practiceLoop = nil; practiceName = nil
         demoStyle = st; demoBpm = st.bpm
         if demoOn { demo.stop(); demoOn = false; toggleDemo() }
     }
+    // practise over one of your own songs instead of the built-in beats
+    func pickPractice() {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.audio]; panel.message = "Pick a song to practise with (the first 10 minutes are used)."
+        guard panel.runModal() == .OK, let url = panel.url, let x = Model.decode(url, sr: demo.outputRate, seconds: 600) else { return }
+        practiceLoop = x; practiceName = url.deletingPathExtension().lastPathComponent; demoBpm = 120
+        if demoOn { demo.stop(); demoOn = false }; toggleDemo()
+    }
     func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
-    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoStyle.bpm }
+    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / (practiceLoop == nil ? demoStyle.bpm : 120) }
     func setBpm(_ b: Double) {
         if linked { link.setTempo(min(200, max(60, b))); return } // with Link, typing a BPM sets everyone's tempo
         send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
@@ -291,7 +336,10 @@ final class Model: ObservableObject {
 
     // pads: 0-3 rolls, 4-7 effect slots
     func fx(_ i: Int) -> FX { i < 4 ? rolls[i] : slots[i - 4] }
-    func padName(_ i: Int) -> String { name(fx(i)) }
+    var buildFX: FX { slots[0] }
+    var breakFX: FX { slots[1] }
+    var relFX: FX { slots[3] }
+    func padName(_ i: Int) -> String { i == 6 ? ISO_MODES[isoMode] : name(fx(i)) }
     func name(_ f: FX) -> String {
         if let k = f.ownSlot, !ownPaths[k].isEmpty { return URL(fileURLWithPath: ownPaths[k]).deletingPathExtension().lastPathComponent }
         return f.name
@@ -307,9 +355,9 @@ final class Model: ObservableObject {
         }
         engine?.setOwn(slot, buf); ownPaths[slot] = url.path; setPad(i, FX.own[slot])
     }
-    static func decode(_ url: URL, sr: Double) -> [Float]? {
+    static func decode(_ url: URL, sr: Double, seconds: Double = 20) -> [Float]? {
         guard let f = try? AVAudioFile(forReading: url) else { return nil }
-        let inFmt = f.processingFormat, frames = min(f.length, AVAudioFramePosition(inFmt.sampleRate * 20))
+        let inFmt = f.processingFormat, frames = min(f.length, AVAudioFramePosition(inFmt.sampleRate * seconds))
         guard frames > 0, let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: AVAudioFrameCount(frames)),
               (try? f.read(into: inBuf, frameCount: AVAudioFrameCount(frames))) != nil,
               let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 1, interleaved: false),
@@ -326,48 +374,88 @@ final class Model: ObservableObject {
         let pk = x.map { abs($0) }.max() ?? 1
         return pk > 0 ? x.map { $0 * 0.9 / pk } : x
     }
+    // pads 1-4 roll while held. Pads 5-7 switch on and off like the RMX's buttons. Pad 8 is the Release lever (hold).
     func on(_ i: Int, _ src: String) {
         let first = held[i].isEmpty; held[i].insert(src)
-        if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true) }
+        guard first else { return }
+        switch i {
+        case 4: setBuildOn(!buildOn)
+        case 5: setBreakOn(!breakOn)
+        case 6: setIsoActive(!isoActive)
+        case 7: releaseLever(true)
+        default: send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true)
+        }
     }
     func off(_ i: Int, _ src: String) {
         guard held[i].remove(src) != nil, held[i].isEmpty else { return }
-        send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false)
+        if i == 7 { releaseLever(false) }
+        if i < 4 { send(Event(kind: .padOff, id: fx(i).rawValue)); padsOn[i] = false; midi.light(note: lpdNote(i), on: false) }
     }
+    func setBuildOn(_ on: Bool) { guard on != buildOn else { return }; send(Event(kind: on ? .padOn : .padOff, id: buildFX.rawValue)); buildOn = on; padsOn[4] = on; midi.light(note: lpdNote(4), on: on) }
+    func setBreakOn(_ on: Bool) { guard on != breakOn else { return }; send(Event(kind: on ? .padOn : .padOff, id: breakFX.rawValue)); breakOn = on; padsOn[5] = on; midi.light(note: lpdNote(5), on: on) }
+    func setIsoActive(_ on: Bool) { isoActive = on; send(Event(kind: .isoOn, a: on ? 1 : 0)); padsOn[6] = on; midi.light(note: lpdNote(6), on: on) }
+    // RELEASE: pulling the lever turns the other sections off, like the RMX
+    func releaseLever(_ down: Bool) {
+        if down {
+            setBuildOn(false); setBreakOn(false); setIsoActive(false); xHold = false
+            send(Event(kind: .relAmt, a: 1)); send(Event(kind: .padOn, id: relFX.rawValue))
+        } else { send(Event(kind: .padOff, id: relFX.rawValue)) }
+        padsOn[7] = down; midi.light(note: lpdNote(7), on: down)
+    }
+    // choosing the effect for a section: if it is on, the new one takes over right away
+    func choose(_ slot: Int, _ f: FX) {
+        let wasOn = slot == 0 ? buildOn : slot == 1 ? breakOn : false
+        if slot == 0 { setBuildOn(false) } else if slot == 1 { setBreakOn(false) } else if slot == 3 && padsOn[7] { releaseLever(false) }
+        slots[slot] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots")
+        if wasOn { if slot == 0 { setBuildOn(true) } else { setBreakOn(true) } }
+    }
+    func chooseIso(_ mode: Int) { if isoMode == mode && isoActive { setIsoActive(false) } else { isoMode = mode; setIsoActive(true) } }
+    func cycle(_ slot: Int) { // PROG CHNG layer: step to the next effect in that section
+        if slot == 2 { isoMode = (isoMode + 1) % 4; return }
+        let list = FX.groups[slot == 3 ? 2 : slot].1, cur = slots[slot]
+        choose(slot, list[((list.firstIndex(of: cur) ?? -1) + 1) % list.count])
+    }
+    func pushSource() { send(Event(kind: .fxSrc, a: fxSong ? 1 : 0, b: fxDrums ? 1 : 0)) }
+    func deleteOverdub() { send(Event(kind: .odClear)) }
     // pad i (0-7) gets a new sound: rolls on 1-4, effects on 5-8
     func setPad(_ i: Int, _ f: FX) {
+        if i >= 4 { if i != 6 { choose(i - 4, f) }; return }
         for src in held[i] { off(i, src) }
-        if i < 4 { rolls[i] = f; UserDefaults.standard.set(rolls.map(\.rawValue), forKey: "rolls") }
-        else { slots[i - 4] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots") }
+        rolls[i] = f; UserDefaults.standard.set(rolls.map(\.rawValue), forKey: "rolls")
     }
     // let go of every pad held by a matching source (a key, the mouse, a MIDI controller)
     func releaseAll(_ match: (String) -> Bool) { for i in 0..<8 { for src in held[i] where match(src) { off(i, src) } } }
     func setKnob(_ i: Int, _ v: Double) {
         knobs[i] = min(1, max(0, v)); sendKnob(i)
-        UserDefaults.standard.set(knobs, forKey: "knobs")
+        UserDefaults.standard.set(knobs, forKey: "knobs-rmx")
     }
     private func sendKnob(_ i: Int) {
-        if let eng = KNOBS[i].eng { send(Event(kind: .knob, id: eng, a: knobs[i])) } else { send(Event(kind: .drum, id: sound)) }
+        let v = knobs[i]
+        if let band = KNOBS[i].iso { let c = (v - 0.5) * 2; send(Event(kind: .isoKnob, id: band, a: abs(c) < 0.06 ? 0 : c)); return } // small dead zone in the middle
+        if let eng = KNOBS[i].eng { send(Event(kind: .knob, id: eng, a: v)); if eng == 3 { send(Event(kind: .knob, id: 5, a: v)) } } // SUB 2 also sets reverb size
     }
     func knobText(_ i: Int) -> String {
         let v = knobs[i]
         switch i {
-        case 0: return SOUND_NAMES[sound]
-        case 1: let st = Int(((v - 0.5) * 24).rounded()); return st > 0 ? "+\(st)" : "\(st)"
-        case 3: return v < 0.47 ? "LOW" : v > 0.53 ? "HIGH" : "OFF"
-        case 5: return ["1/4", "1/2", "3/4", "1"][min(3, Int(v * 4))]
+        case 1: return ["1/4", "1/2", "3/4", "1"][min(3, Int(v * 4))]
+        case 3: let st = Int(((v - 0.5) * 24).rounded()); return st > 0 ? "+\(st)" : "\(st)"
+        case 4, 5, 6:
+            let c = (v - 0.5) * 2
+            if abs(c) < 0.06 { return "0" }
+            return (c < 0 ? ISO_SIDES[isoMode].0 : ISO_SIDES[isoMode].1) + " \(Int(abs(c) * 100))"
         default: return "\(Int((v * 100).rounded()))"
         }
     }
     func tap() { send(Event(kind: .tap, a: 0.012)) }
-    func pickSound(_ s: Int) { setKnob(0, (Double(s) + 0.5) / 4) }
+    func pickSound(_ s: Int) { drumSound = s; send(Event(kind: .drum, id: s)) }
+    func tapSound(_ s: Int) { drumSound = s; send(Event(kind: .tapDrum, id: s)) } // plays it and makes it the roll sound
 
     // a control fired (from MIDI or keyboard)
     private func fire(_ t: Int, down: Bool, src: String) {
         switch t {
         case 0..<8: down ? on(t, src) : off(t, src)
         case 200: if down { tap() }
-        case 300..<304: if down { pickSound(t - 300) }
+        case 300..<304: if down { tapSound(t - 300) }
         default: break
         }
     }
@@ -397,6 +485,13 @@ final class Model: ObservableObject {
     func keyLabel(_ t: Int) -> String { keyMap.first(where: { $0.value == t }).map { $0.key == " " ? "Space" : $0.key.uppercased() } ?? "Not set" }
     private func log(_ s: String) { midiLog.insert(s, at: 0); if midiLog.count > 8 { midiLog.removeLast() } }
 
+    // LPD8 PROG CHNG mode: pads 1-4 play and pick the drum, pads 5-8 step to the next effect of their section
+    private func programPad(_ d: Device, _ v: Int) {
+        guard d != .ddj else { return }
+        let pad = v % 8
+        log("\(d.label) PROG CHNG pad \(pad + 1)")
+        if pad < 4 { tapSound(pad) } else { cycle(pad - 4) }
+    }
     private func midiNote(_ d: Device, _ ch: Int, _ n: Int, _ isOn: Bool) {
         let key = mk(d, true, ch, n)
         let t = midiMap[key] ?? (d != .ddj && (36...43).contains(n) && !hasLearned(d, n - 36) ? n - 36 : nil)
@@ -498,9 +593,9 @@ final class Model: ObservableObject {
 let BG = Color(hex: "#0b0a10"), CARD = Color(hex: "#14121b"), CARD2 = Color(hex: "#1c1925"), LINE = Color(hex: "#2a2635"), OK = Color(hex: "#3ddc97"), BAD = Color(hex: "#ff4d5e")
 let DIM = Color.white.opacity(0.5), FAINT = Color.white.opacity(0.3)
 let PERMISSION_URL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!
-let CANVAS = CGSize(width: 1280, height: 800)
+let CANVAS = CGSize(width: 1280, height: 880)
 
-// Everything is laid out on a fixed 1280x800 canvas, then scaled to fit the window,
+// Everything is laid out on a fixed 1280x880 canvas, then scaled to fit the window,
 // so it looks the same in a small window and in full screen.
 struct ContentView: View {
     @EnvironmentObject var m: Model
@@ -627,6 +722,11 @@ struct TopBar: View {
             .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 16).frame(height: 36)
             .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
             .explains("Setups save your pad choices and knob positions, so you can switch between them, e.g. one for house and one for hip-hop.", m)
+            Button { m.uiLocked.toggle() } label: {
+                Image(systemName: m.uiLocked ? "lock.fill" : "lock.open").font(.system(size: 13, weight: .semibold)).foregroundStyle(m.uiLocked ? m.accent : DIM)
+                    .frame(width: 36, height: 36).background(Circle().fill(CARD2)).overlay(Circle().stroke(LINE))
+            }.buttonStyle(.plain)
+            .explains("Lock: stops stray mouse clicks changing anything mid-set. The LPD8 and keyboard keep working.", m)
             Pill(m.recording ? "● Recording" : "Record", fill: m.recording ? BAD : nil) { m.toggleRec() }
                 .explains("Records everything you hear, effects included, to Music › ROLLBOX.", m)
         }
@@ -699,17 +799,28 @@ struct Pill: View {
 struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        VStack(spacing: 24) {
-            HStack(spacing: 24) {
-                TempoCard().frame(width: 400)
-                DrumCard().frame(width: 380)
-                ConnectionsCard()
-            }.frame(height: 170)
-            HStack(spacing: 24) {
-                PadsCard()
-                KnobsCard().frame(width: 390)
+        VStack(spacing: 20) {
+            HStack(spacing: 20) {
+                TempoCard().frame(width: 390)
+                XPadCard()
+                ConnectionsCard().frame(width: 340)
+            }.frame(height: 214)
+            if m.controllerView { LPD8Card() } else {
+                HStack(spacing: 20) { PadsCard(); KnobsCard().frame(width: 390) }
             }
             HintBar()
+        }
+        .overlay {
+            if m.uiLocked {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24).fill(BG.opacity(0.75))
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.fill").font(.system(size: 28)).foregroundStyle(m.accent)
+                        Text("Locked. Your LPD8 and keyboard still work.").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                        Pill("Unlock") { m.uiLocked = false }
+                    }
+                }
+            }
         }
     }
 }
@@ -741,38 +852,105 @@ struct TempoCard: View {
                         Pill("×2", height: 30) { m.send(Event(kind: .scale, a: 2)) }.explains("Doubles the BPM, if it reads half.", m)
                         if m.tapMode { Pill("AUTO", height: 30) { m.send(Event(kind: .auto)) }.explains("Go back to finding the BPM by itself.", m) }
                     }
+                    HStack(spacing: 6) {
+                        Pill("NUDGE −", height: 30) { m.timing = max(-40, m.timing - 2) }.explains("Nudge: moves the rolls a hair earlier (2 ms) if they land just after the kick.", m)
+                        Pill("NUDGE +", height: 30) { m.timing = min(40, m.timing + 2) }.explains("Nudge: moves the rolls a hair later (2 ms) if they land just before the kick.", m)
+                        Text(m.timing == 0 ? "" : String(format: "%+.0f ms", m.timing)).font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundStyle(DIM)
+                            .onTapGesture(count: 2) { m.timing = 0 }
+                    }
                 }
             }
         }
     }
 }
 
-struct DrumCard: View {
+struct XPadCard: View {
     @EnvironmentObject var m: Model
-    let icons = ["circle.fill", "circle.circle", "hands.clap.fill", "circle.dotted"]
     var body: some View {
-        Card("DRUM SOUND", help: "Picks which drum the roll pads play. Also on knob K1, or the Q W E R keys.") {
-            HStack(spacing: 10) {
-                ForEach(0..<4, id: \.self) { s in
-                    let sel = m.sound == s
-                    Button { m.pickSound(s) } label: {
-                        VStack(spacing: 6) {
-                            Image(systemName: icons[s]).font(.system(size: 18))
-                            Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold))
-                            Text(m.keyLabel(300 + s)).font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 4).stroke(sel ? Color.white.opacity(0.6) : LINE))
-                                .opacity(m.keyLabel(300 + s) == "Not set" ? 0 : 0.8)
-                        }
-                        .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
-                        .frame(maxWidth: .infinity).frame(height: 86)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(sel ? m.accent : CARD2))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(sel ? m.accent : LINE))
-                    }.buttonStyle(.plain)
-                    .explains("Roll pads will play the \(SOUND_NAMES[s].lowercased()). Shortcut: the \(m.keyLabel(300 + s)) key.", m)
+        Card("X-PAD", help: "Like the X-PAD on the RMX. Tap a drum to play it once; it also becomes the sound the roll pads use. HOLD keeps a roll going after you let go. MUTE silences the drums. OVERDUB records what you tap into a 1-bar loop, DELETE clears it. BANK B swaps to a second drum kit. DIVIDE makes a roll get faster every bar. FX ON picks what the effects apply to: the song, the drums, or both.") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    ForEach(0..<4, id: \.self) { s in
+                        let sel = m.sound == s
+                        Button { m.tapSound(s) } label: {
+                            HStack(spacing: 6) {
+                                DrumGlyph(kind: s).frame(width: 22, height: 18)
+                                Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold)).lineLimit(1).fixedSize()
+                                if m.keyLabel(300 + s) != "Not set" { Text(m.keyLabel(300 + s)).font(.system(size: 10, weight: .bold, design: .monospaced)).opacity(0.6) }
+                            }
+                            .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                            .frame(maxWidth: .infinity).frame(height: 46)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(sel ? m.accent : CARD2))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(sel ? m.accent : LINE))
+                        }.buttonStyle(.plain)
+                        .explains("Plays the \(SOUND_NAMES[s].lowercased()) and makes it the roll sound. Shortcut: \(m.keyLabel(300 + s)).", m)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Chip("HOLD", $m.xHold).explains("HOLD: a roll keeps going after you let go of the pad. Press again (or pull the Release lever) to stop it.", m)
+                    Chip("MUTE", $m.xMute).explains("MUTE: silences the drums, so you can drop them out and back in.", m)
+                    Chip("BANK B", $m.bankB).explains("BANK B: swaps to a second drum kit (harder, more electronic).", m)
+                    Chip("DIVIDE", $m.divide).explains("DIVIDE ROLL: a held roll doubles in speed every bar, like a snare build.", m)
+                }
+                HStack(spacing: 6) {
+                    Chip("OVERDUB", $m.overdub).explains("OVERDUB: drums you tap are recorded into a 1-bar loop that keeps playing.", m)
+                    Pill("DELETE", height: 28) { m.deleteOverdub() }.explains("DELETE: clears the overdub loop.", m)
+                    Text("FX ON").font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(FAINT).padding(.leading, 6)
+                    Chip("SONG", $m.fxSong).explains("FX source: effects apply to the song from rekordbox.", m)
+                    Chip("DRUMS", $m.fxDrums).explains("FX source: effects apply to ROLLBOX's drums too.", m)
                 }
             }
         }
+    }
+}
+// a small on/off button
+// roll pads: one tick per hit in a beat, so 1/16 looks busier than 1/4
+struct RollGlyph: View {
+    let fx: FX
+    var body: some View {
+        let n = [FX.r1: 1, .r2: 2, .r4: 4, .r8: 8, .r16: 16, .r32: 16][fx] ?? 4
+        HStack(spacing: n > 8 ? 1.5 : 3) { ForEach(0..<n, id: \.self) { _ in Capsule().frame(width: n > 8 ? 2 : 3, height: 16) } }.frame(height: 18)
+    }
+}
+// little drawings of each drum: kick (bass drum from the front), snare (with sticks), clap, hi-hat (two cymbals on a stand)
+struct DrumGlyph: View {
+    let kind: Int
+    var body: some View {
+        if kind == 2 { Image(systemName: "hands.clap.fill").font(.system(size: 14)) } else {
+            Canvas { c, sz in
+                let w = sz.width, h = sz.height, st = StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                func line(_ a: CGPoint, _ b: CGPoint) { var p = Path(); p.move(to: a); p.addLine(to: b); c.stroke(p, with: .foreground, style: st) }
+                switch kind {
+                case 0: // kick
+                    let d = min(w, h) - 1, r = CGRect(x: (w - d) / 2, y: (h - d) / 2, width: d, height: d)
+                    c.stroke(Path(ellipseIn: r), with: .foreground, lineWidth: 1.8)
+                    c.fill(Path(ellipseIn: r.insetBy(dx: d * 0.32, dy: d * 0.32)), with: .foreground)
+                case 1: // snare
+                    let top = CGRect(x: w * 0.1, y: h * 0.38, width: w * 0.8, height: h * 0.22)
+                    c.stroke(Path(ellipseIn: top), with: .foreground, lineWidth: 1.5)
+                    var b = Path(); b.move(to: CGPoint(x: top.minX, y: top.midY)); b.addLine(to: CGPoint(x: top.minX, y: h * 0.92))
+                    b.addLine(to: CGPoint(x: top.maxX, y: h * 0.92)); b.addLine(to: CGPoint(x: top.maxX, y: top.midY)); c.stroke(b, with: .foreground, lineWidth: 1.5)
+                    line(CGPoint(x: w * 0.2, y: h * 0.05), CGPoint(x: w * 0.55, y: h * 0.42)); line(CGPoint(x: w * 0.8, y: h * 0.05), CGPoint(x: w * 0.45, y: h * 0.42))
+                default: // hi-hat
+                    c.fill(Path(ellipseIn: CGRect(x: w * 0.08, y: h * 0.12, width: w * 0.84, height: h * 0.18)), with: .foreground)
+                    c.fill(Path(ellipseIn: CGRect(x: w * 0.08, y: h * 0.34, width: w * 0.84, height: h * 0.18)), with: .foreground)
+                    line(CGPoint(x: w / 2, y: h * 0.02), CGPoint(x: w / 2, y: h * 0.98)); line(CGPoint(x: w * 0.3, y: h * 0.98), CGPoint(x: w * 0.7, y: h * 0.98))
+                }
+            }
+        }
+    }
+}
+struct Chip: View {
+    @EnvironmentObject var m: Model
+    let title: String; @Binding var on: Bool
+    init(_ t: String, _ b: Binding<Bool>) { title = t; _on = b }
+    var body: some View {
+        Button { on.toggle() } label: {
+            Text(title).font(.system(size: 11, weight: .bold)).tracking(0.8).lineLimit(1).fixedSize()
+                .foregroundStyle(on ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                .padding(.horizontal, 12).frame(height: 28)
+                .background(Capsule().fill(on ? m.accent : CARD2)).overlay(Capsule().stroke(on ? m.accent : LINE))
+        }.buttonStyle(.plain)
     }
 }
 
@@ -792,10 +970,12 @@ struct ConnectionsCard: View {
                         .explains("Plays a built-in beat through your Mac's speakers so you can try every pad and knob without rekordbox.", m)
                     Menu {
                         ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
-                    } label: { Text(m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)) }
+                        Divider()
+                        Button("Practise with your own song…") { m.pickPractice() }
+                    } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 110) }
                     .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
                     .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                    .explains("Pick the style of test beat: House, Tech House, Hip-Hop or EDM.", m)
+                    .explains("Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Type your song's BPM into the box next to it.", m)
                     HStack(spacing: 0) {
                         Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
                         BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 13, width: 40) { m.setDemoBpm($0) }
@@ -813,14 +993,25 @@ struct ConnectionsCard: View {
 struct PadsCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card("PADS", help: "Hold a pad to play it, let go to stop. Top row: effects. Bottom row: drum rolls using the drum sound you picked. Click ⌄ on any pad to change what it does. Pads match the LPD8: 5 to 8 on top, 1 to 4 below.") {
+        Card("PADS", help: "Pads match the LPD8: 5 to 8 on top, 1 to 4 below. Pads 5, 6 and 7 switch an RMX section on and off (tap again to stop). Pad 8 is the Release lever: hold it to release, and it switches the other sections off. Pads 1 to 4 roll while you hold them. Click ⌄ to pick which effect a pad uses.") {
             VStack(alignment: .leading, spacing: 12) {
-                RowLabel("EFFECTS", "build up, break down, release")
+                RowLabel("RMX SECTIONS", "5 to 7: tap on, tap off · 8: hold to release")
                 HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
                 HStack {
                     RowLabel("DRUM ROLLS", "hold to play")
                     Spacer()
-                    Toggle(isOn: $m.snap) { Text("Snap to beat").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
+                    RollToggles()
+                }.padding(.top, 10)
+                HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
+            }
+        }
+    }
+}
+struct RollToggles: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+                HStack {
+                    Toggle(isOn: $m.snap) { Text("Quantize").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
                         .toggleStyle(.switch).controlSize(.small)
                         .explains("Snap to beat ON: a roll waits for the next beat before it starts, so it is always in time. OFF: it starts the instant you hit the pad.", m)
                     HelpDot("Snap to beat ON: when you hit a roll pad, the roll waits for the next beat, so it always starts in time (like the RMX-1000). OFF: it starts the moment you hit the pad.")
@@ -828,10 +1019,7 @@ struct PadsCard: View {
                         .toggleStyle(.switch).controlSize(.small).padding(.leading, 10)
                         .explains("One roll at a time ON: hitting another roll pad while one is playing switches speed smoothly, in time, with no doubled-up hits. Let go and it goes back to the pad you are still holding.", m)
                     HelpDot("ON: pressing a second roll pad takes over from the first one right where it is, in time, with no overlapping drum hits. Let go of it and the first roll carries on. OFF: each pad press starts its roll fresh.")
-                }.padding(.top, 10)
-                HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
-            }
-        }
+                }
     }
 }
 struct RowLabel: View {
@@ -848,25 +1036,33 @@ struct RowLabel: View {
 struct PadView: View {
     @EnvironmentObject var m: Model
     let i: Int
+    var alt: String? = nil // what the pad does in PROG CHNG mode (LPD8 model view)
     @State private var pressed = false
     var body: some View {
-        let on = m.padsOn[i], f = m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
+        let on = m.padsOn[i], f = i == 6 ? FX.noise : m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Image(systemName: f.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(on ? txt : m.accent)
+                Group {
+                    if i < 4 { RollGlyph(fx: f) } else { Image(systemName: i == 6 ? "slider.vertical.3" : f.icon).font(.system(size: 17, weight: .semibold)) }
+                }.foregroundStyle(on ? txt : m.accent)
+                if i >= 4 { Text(PAD_ROLES[i - 4].uppercased()).font(.system(size: 10, weight: .bold)).tracking(1).opacity(on ? 0.8 : 0.45).lineLimit(1).fixedSize() }
                 Spacer()
                 Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.7 : 0.35)
                 Menu {
                     if i < 4 {
                         ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
+                    } else if i == 6 {
+                        ForEach(0..<4, id: \.self) { k in Button((m.isoMode == k ? "✓ " : "    ") + ISO_MODES[k]) { m.isoMode = k } }
                     } else {
-                        ForEach(FX.groups, id: \.0) { g in Section(g.0) { ForEach(g.1, id: \.self) { c in Button(c.name) { m.setPad(i, c) } } } }
+                        let g = FX.groups[i == 7 ? 2 : i - 4]
+                        ForEach(g.1, id: \.self) { c in Button((m.fx(i) == c ? "✓ " : "    ") + c.name) { m.setPad(i, c) } }
                     }
                 } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
             }
             Spacer()
             Text(m.padName(i)).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+            if let alt { Text(alt).font(.system(size: 10, weight: .semibold)).opacity(on ? 0.7 : 0.4).lineLimit(1).padding(.top, 4) }
         }
         .foregroundStyle(on ? txt : .white)
         .padding(16)
@@ -883,14 +1079,71 @@ struct PadView: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { _ in if !pressed { pressed = true; m.on(i, "mouse") } }
             .onEnded { _ in pressed = false; m.off(i, "mouse") })
-        .explains("\(m.padName(i)): \(f.help)", m)
+        .explains(i == 6 ? "Isolate FX (\(ISO_MODES[m.isoMode])): tap to switch on, then turn K5, K6, K7 to work the low, mid and high. Tap again to switch off." : i == 4 || i == 5 ? "\(m.padName(i)): \(f.help) Tap to switch on, tap again to switch off. K1 sets how strong." : "\(m.padName(i)): \(f.help)", m)
+    }
+}
+
+// Settings › Play screen › LPD8 model: a clean drawing of the controller with every pad and knob labelled
+struct LPD8Card: View {
+    @EnvironmentObject var m: Model
+    let progAlt = ["Kick", "Snare", "Clap", "Hi-Hat"].map { "PROG CHNG: play \($0)" } + ["PROG CHNG: next Build Up", "PROG CHNG: next Break Down", "PROG CHNG: next Isolate mode", "PROG CHNG: next Release"]
+    var body: some View {
+        HStack(alignment: .top, spacing: 22) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("LPD8").font(.system(size: 22, weight: .heavy)).tracking(2).foregroundStyle(.white)
+                Text("ROLLBOX map").font(.system(size: 10, weight: .semibold)).tracking(1.5).foregroundStyle(FAINT).padding(.bottom, 12)
+                side("PROGRAM", "Leave on program 1", false)
+                side("NOTE", "Normal: play the pads", true)
+                side("PROG CHNG", "2nd layer: grey text on pads", false)
+                side("CC", "Not used", false)
+                Spacer()
+                RollTogglesStacked()
+            }.frame(width: 150)
+            VStack(spacing: 14) {
+                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0, alt: progAlt[$0]) } }
+                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0, alt: progAlt[$0]) } }
+            }
+            VStack(spacing: 4) {
+                Text("SCENE FX · PITCH").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
+                HStack(spacing: 4) { ForEach(0..<4, id: \.self) { KnobView(i: $0) } }
+                Spacer(minLength: 10)
+                Text("ISOLATE · DRUM LEVEL").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
+                HStack(spacing: 4) { ForEach(4..<8, id: \.self) { KnobView(i: $0) } }
+            }.frame(width: 330)
+        }
+        .padding(26)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 30).fill(LinearGradient(colors: [Color(hex: "#1d1a24"), Color(hex: "#121016")], startPoint: .top, endPoint: .bottom)))
+        .overlay(RoundedRectangle(cornerRadius: 30).stroke(Color.white.opacity(0.14), lineWidth: 1.5))
+        .shadow(color: .black.opacity(0.5), radius: 20, y: 8)
+    }
+    func side(_ name: String, _ what: String, _ lit: Bool) -> some View {
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 5).fill(lit ? m.accent : CARD2).frame(width: 30, height: 18)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(LINE)).shadow(color: lit ? m.accent.opacity(0.6) : .clear, radius: 6)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name).font(.system(size: 10, weight: .bold)).tracking(1).foregroundStyle(.white.opacity(0.85))
+                Text(what).font(.system(size: 10)).foregroundStyle(FAINT).lineLimit(1).fixedSize()
+            }
+        }
+    }
+}
+struct RollTogglesStacked: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $m.snap) { Text("Quantize").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }.toggleStyle(.switch).controlSize(.small)
+                .explains("Quantize ON: a roll waits for the next beat before it starts, so it is always in time.", m)
+            Toggle(isOn: $m.oneRoll) { Text("One roll").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }.toggleStyle(.switch).controlSize(.small)
+                .explains("One roll at a time: a second roll pad takes over smoothly, with no doubled-up hits.", m)
+        }
     }
 }
 
 struct KnobsCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card("KNOBS", help: "These match the 8 knobs on the LPD8 (K1 to K4 on top). Drag a knob up or down with the mouse, double-click to reset it. Hover any knob to see what it does.") {
+        Card("KNOBS", help: "These match the 8 knobs on the LPD8. Top row K1 to K4: Scene FX amount, its two sub settings, and drum pitch. Bottom row K5 to K8: Isolate low, mid, high, and drum level. Drag a knob up or down with the mouse, double-click to reset it. Hover any knob to see what it does.") {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 22) {
                 ForEach(0..<8, id: \.self) { KnobView(i: $0) }
             }
@@ -1107,7 +1360,11 @@ struct SettingsPage: View {
                             ColorPicker("", selection: Binding(get: { m.accent }, set: { m.accentHex = $0.hex }), supportsOpacity: false).labelsHidden()
                         }
                     }
-                }.frame(height: 150)
+                    row("Play screen") {
+                        Picker("", selection: $m.controllerView) { Text("Normal").tag(false); Text("LPD8 model").tag(true) }.pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                    }
+                    note("LPD8 model shows a drawing of your controller with every pad and knob labelled.")
+                }.frame(height: 230)
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
                     row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
                     row("") { HStack(spacing: 10) { Pill("Check now", height: 32) { u.check() }; if u.available != nil { Pill("Update now", fill: m.accent, height: 32) { u.install() } } } }

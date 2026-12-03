@@ -155,6 +155,28 @@ func synthFX(_ name: Int, sr: Float) -> [Float] {
     return o.map { $0 * 0.85 / pk }
 }
 
+// bank B kit (RMX BANK button): 808 kick, rim snare, big clap, open hat. Synthesized here too.
+func synthDrumB(_ name: Int, sr: Float) -> [Float] {
+    let len = Int(sr * [1.1, 0.25, 0.6, 0.45][name]); var o = [Float](repeating: 0, count: len)
+    var bq = Biquad(); var ph: Float = 0
+    if name == 1 { bq.set(.bp, 1800, 3, sr) }; if name == 2 { bq.set(.bp, 1000, 0.9, sr) }; if name == 3 { bq.set(.hp, 6000, 0.7, sr) }
+    for i in 0..<len {
+        let t = Float(i) / sr, nz = Float.random(in: -1...1)
+        switch name {
+        case 0: ph += TAU * (42 + 60 * exp(-t * 40)) / sr; o[i] = tanh(1.3 * sin(ph) * exp(-t * 2.6))
+        case 1: ph += TAU * 820 / sr; o[i] = sin(ph) * exp(-t * 45) * 0.7 + bq.L(nz) * exp(-t * 60)
+        case 2:
+            var e: Float = 0
+            for st: Float in [0, 0.008, 0.017, 0.026] where t >= st { e += exp(-(t - st) * 160) }
+            if t >= 0.035 { e += 0.9 * exp(-(t - 0.035) * 7) }
+            o[i] = bq.L(nz) * e
+        default: o[i] = bq.L(nz) * exp(-t * 9)
+        }
+    }
+    let pk = o.map { abs($0) }.max() ?? 1
+    return o.map { $0 * 0.9 / pk }
+}
+
 // drums: synthesized here, nothing sampled
 func synthDrum(_ name: Int, sr: Float) -> [Float] {
     let secs: [Float] = [0.5, 0.35, 0.4, 0.15]
@@ -251,11 +273,15 @@ extension FX {
     var icon: String {
         switch self {
         case .r1, .r2, .r4, .r8, .r16, .r32: return "circle.grid.2x2.fill"
-        case .hpfecho, .lpfecho, .crushecho, .delay, .dub: return "repeat"
+        case .hpfecho: return "chevron.up.circle"          // filter sweeps up
+        case .lpfecho: return "chevron.down.circle"        // filter sweeps down
+        case .crushecho: return "rectangle.compress.vertical"
+        case .delay: return "wave.3.right"                 // plain echo
+        case .dub: return "repeat"
         case .spiral: return "tornado"
         case .reverb: return "water.waves"
         case .shimmer: return "sparkles"
-        case .riser: return "arrow.up.right"
+        case .riser: return "wind"
         case .noise: return "waveform"
         case .trem: return "metronome"
         case .pitch: return "arrow.up"
@@ -268,8 +294,8 @@ extension FX {
         case .buildup: return "chart.line.uptrend.xyaxis"
         case .echoout: return "speaker.wave.2.circle"
         case .own1, .own2, .own3, .own4: return "star.fill"
-        case .bpfecho: return "repeat"
-        case .spiralDown: return "tornado"
+        case .bpfecho: return "scope"
+        case .spiralDown: return "hurricane"
         case .reverbUp: return "water.waves.and.arrow.up"
         case .reverbDown: return "water.waves.and.arrow.down"
         }
@@ -277,7 +303,8 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll, link, metro }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll, link, metro,
+                       relAmt, tapDrum, xHold, xMute, bank, overdub, odClear, divide, fxSrc, isoOn, isoMode, isoKnob }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -293,12 +320,27 @@ final class Engine {
     // the grid glides toward the newest tempo estimate (or Link) instead of jumping, so rolls never stutter
     var tgtOn = false, tgtT0: Double = 0, tgtBeat: Double = 0, tgtBpm: Double = 120
     var lastHitBeat: Double = -1e9
+    // RMX X-PAD extras
+    var xHold = false, xMute = false, bankB = false, overdubOn = false, divideMode = false
+    var pattern = [UInt8](repeating: 0, count: 16), lastStep = Int.min, skipStep = -1, skipMask: UInt8 = 0
+    var baseDiv: Double = 1, rollStartBeat: Double = 0
+    // RMX FX SOURCE: what goes through Isolate and Scene FX
+    var inputFX = true, xpadFX = false
+    // RMX RELEASE FX lever: how far it is pulled (pads pull it all the way)
+    var relAmt: Float = 1
+    // RMX ISOLATE FX: low/mid/high bands, each -1 (left) ... +1 (right)
+    enum IsoMode: Int { case isolator, cutAdd, transRoll, gateDrive }
+    var isoOn = false, isoMode = IsoMode.isolator, iso: [Float] = [0, 0, 0]
+    private var xLoL: Float = 0, xLoR: Float = 0, xHiL: Float = 0, xHiR: Float = 0
+    private var isoG: [Float] = [1, 1, 1], isoEnv: [Float] = [0, 0, 0]
+    private var isoDL: [DelayLine] = []
+    private var sceneHp = Biquad(), sceneLp = Biquad(), sceneHpOn = false, sceneLpOn = false
     // metronome: a click on every beat, higher on beat 1 of the bar
     var metro = false, metroVol: Float = 0.5, lastClickBeat: Double = -1, clickEnv: Float = 0, clickPh: Float = 0, clickFreq: Float = 1200
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
-    var drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser, 6-9 your own sounds
+    var drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser, 6-9 your own sounds, 10-13 bank B drums
     struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false; var fading = false }
     var voices = [Voice](repeating: Voice(), count: 24), nextVoice = 0 // enough that 1/32 rolls never cut a hit short
     var held = [Bool](repeating: false, count: FX.allCases.count)
@@ -338,8 +380,9 @@ final class Engine {
 
     init(sampleRate: Double) {
         sr = Float(sampleRate)
-        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))] + Array(repeating: [Float](repeating: 0, count: 2), count: 4)
+        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))] + Array(repeating: [Float](repeating: 0, count: 2), count: 4) + (0..<4).map { synthDrumB($0, sr: Float(sampleRate)) } // 10-13 bank B
         tape = DelayLine(Int(8 * sampleRate)); outEcho = Echo(.lpf, sr: Float(sampleRate))
+        isoDL = (0..<3).map { _ in DelayLine(Int(sampleRate)) }
         hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
         delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
         rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr); revUp = FDN(sr: sr); revDn = FDN(sr: sr)
@@ -390,6 +433,18 @@ final class Engine {
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
         case .oneRoll: oneRoll = e.a > 0
+        case .relAmt: relAmt = Float(clampd(e.a, 0, 1))
+        case .tapDrum: drum = e.id; let g = k[0]; voices[nextVoice] = Voice(buf: kitBuf(e.id), p: 0, rate: pitchRate, g: g, live: true); nextVoice = (nextVoice + 1) % voices.count; record(kitBuf(e.id))
+        case .xHold: xHold = e.a > 0; if !xHold && rollDepth == 0 && !buildOn { rolling = false }
+        case .xMute: xMute = e.a > 0
+        case .bank: bankB = e.a > 0
+        case .overdub: overdubOn = e.a > 0
+        case .odClear: for i in 0..<16 { pattern[i] = 0 }
+        case .divide: divideMode = e.a > 0
+        case .fxSrc: inputFX = e.a > 0; xpadFX = e.b > 0
+        case .isoOn: isoOn = e.a > 0
+        case .isoMode: isoMode = IsoMode(rawValue: e.id) ?? .isolator
+        case .isoKnob: if (0..<3).contains(e.id) { iso[e.id] = Float(clampd(e.a, -1, 1)) }
         case .metro: metro = e.a > 0; metroVol = Float(e.b); lastClickBeat = beatAt(n).rounded(.down)
         case .link: linked = e.a > 0; if linked { tapMode = false }; tgtOn = false
         case .setBpm: tgtOn = false; let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
@@ -406,13 +461,23 @@ final class Engine {
         anchor(t - offset, nb, keep: 0)
     }
     var onHit: ((Double) -> Void)? // self-test only
+    func kitBuf(_ d: Int) -> Int { bankB ? 10 + d : d }
+    var pitchRate: Float { pow(2, ((k[1] - 0.5) * 24 + pitchRise) / 12) }
+    // OVERDUB: a one-bar loop of 16 steps; each hit is stored on the nearest step
+    private func record(_ buf: Int) {
+        guard overdubOn, buf < 4 || (10..<14).contains(buf) else { return }
+        let bit = UInt8(1 << (buf < 4 ? buf : buf - 6))
+        let st = Int((beatAt(n) * 4).rounded()), s16 = ((st % 16) + 16) % 16
+        pattern[s16] |= bit
+        if st > Int((beatAt(n) * 4).rounded(.down)) { skipStep = s16; skipMask = bit } // rounded forward: don't play it twice this pass
+    }
     private func oneShot(_ buf: Int, _ g: Float) {
         voices[nextVoice] = Voice(buf: buf, p: 0, rate: 1, g: g, live: true); nextVoice = (nextVoice + 1) % voices.count
     }
     private func hit() {
-        onHit?(n); lastHitBeat = beatAt(n)
-        let rate = pow(2, ((k[1] - 0.5) * 24 + pitchRise) / 12)
-        voices[nextVoice] = Voice(buf: drum, p: 0, rate: rate, g: k[0], live: true); nextVoice = (nextVoice + 1) % voices.count
+        onHit?(n); lastHitBeat = beatAt(n); record(kitBuf(drum))
+        let rate = pitchRate
+        voices[nextVoice] = Voice(buf: kitBuf(drum), p: 0, rate: rate, g: k[0], live: true); nextVoice = (nextVoice + 1) % voices.count
     }
     private func startRoll(_ d: Double) {
         let bp = beatAt(n)
@@ -425,13 +490,13 @@ final class Engine {
             hit(); rollNext = (bp / d).rounded(.down) * d + d
             if rollNext - bp < 0.5 * d { rollNext += d }
         }
-        rollDiv = d; rolling = true
+        rollDiv = d; baseDiv = d; rollStartBeat = bp; rolling = true
     }
     // change speed mid-roll: keep the grid. The hit that is already sounding rings out naturally (cutting it is a hiccup).
     private func switchRoll(_ d: Double) {
         guard d != rollDiv else { return }
         let bp = beatAt(n)
-        rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
+        rollDiv = d; baseDiv = d; rollStartBeat = bp; rollNext = (bp / d).rounded(.down) * d + d
         if rollNext - lastHitBeat < 0.5 * d { rollNext += d } // never right on top of the last hit
     }
     private var lastStutter: FX = .stut4
@@ -487,6 +552,7 @@ final class Engine {
             for i in 0..<rollDepth where rollStack[i] != id { rollStack[j] = rollStack[i]; j += 1 }
             rollDepth = j
             if buildOn { return } // the build-up owns the roll until it is let go
+            if j == 0 && xHold { return } // HOLD: keep rolling
             if oneRoll && rolling && !wasPlaying && j > 0 { return } // let go of a pad underneath: the playing roll carries on untouched
             if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { oneRoll && rolling ? switchRoll(d) : startRoll(d) } else { rolling = false }
             return
@@ -523,7 +589,32 @@ final class Engine {
         }
     }
 
+    // one ISOLATE FX band. Left of centre and right of centre do the two halves of each mode.
+    private func isoBand(_ b: Int, _ xl: Float, _ xr: Float, _ bp: Double) -> (Float, Float) {
+        let v = iso[b], a = abs(v)
+        if a < 0.02 { isoG[b] += (1 - isoG[b]) * 0.01; return (xl * isoG[b], xr * isoG[b]) }
+        let dl = isoDL[b], ph = Float((bp * 4).truncatingRemainder(dividingBy: 1)), st = Int((bp * 4).rounded(.down))
+        var g: Float = 1, yl = xl, yr = xr
+        switch isoMode {
+        case .isolator: g = v < 0 ? 1 - a : 1 + a // kill to boost
+        case .cutAdd:
+            if v < 0 { g = st & 1 == 1 ? 1 - a : 1 } // CUT: drop every other 16th of this band
+            else { dl.tap(Float(spb * 0.5)); yl += dl.ol * a; yr += dl.or * a; dl.push(xl + dl.ol * a * 0.6, xr + dl.or * a * 0.6); g = 1 } // ADD: extra hits
+        case .transRoll:
+            if v < 0 { g = ph < 0.5 ? 1 : 1 - a } // TRANS: chop at 1/16
+            else { dl.tap(Float(spb * 0.125)); yl = xl * (1 - a * 0.7) + dl.ol * a; yr = xr * (1 - a * 0.7) + dl.or * a; dl.push(xl + dl.ol * 0.85 * a, xr + dl.or * 0.85 * a) } // ROLL: repeats
+        case .gateDrive:
+            if v < 0 { // GATE: only the loud hits of this band get through
+                isoEnv[b] = max(abs(xl) + abs(xr), isoEnv[b] * 0.9995); let thr = a * 0.25 * isoEnv[b]
+                g = (abs(xl) + abs(xr)) > thr ? 1 : 1 - a
+            } else { let d = 1 + a * 8; yl = tanh(xl * d) / (1 + a * 1.5); yr = tanh(xr * d) / (1 + a * 1.5) } // DRIVE
+        }
+        isoG[b] += (g - isoG[b]) * 0.02 // smooth, no clicks
+        return (yl * isoG[b], yr * isoG[b])
+    }
+
     // glide the grid toward a target beat for sample n: big errors jump, small ones are nudged a little each block
+    private var clickDecayWood: Float { exp(-1 / (0.018 * sr)) }
     private func glide(to target: Double, bpm newBpm: Double, frames: Int) {
         let cur = beatAt(n), err = target - cur, blockBeats = Double(frames) / spb
         let step = abs(err) > 0.3 ? err : max(-0.04 * blockBeats, min(0.04 * blockBeats, err * 0.15)) // at most 4% faster or slower
@@ -569,6 +660,15 @@ final class Engine {
             rollDiv = t < 2 ? 1 : t < 4 ? 0.5 : t < 6 ? 0.25 : 0.125
             pitchRise = Float(min(12, t * 1.5))
         }
+        if divideMode && rolling && !buildOn { // DIVIDE ROLL: twice as fast every bar while held
+            rollDiv = max(0.03125, baseDiv / pow(2, ((beatAt(n) - rollStartBeat) / 4).rounded(.down)))
+        }
+        // Scene FX that cut sound (HPF / LPF Echo) also sweep the music itself, as far as the SCENE knob says
+        let hpCut = 20 * pow(2, 7 * k[4] * hpf.send), lpCut = 20000 * pow(2, -6 * k[4] * lpf.send)
+        sceneHpOn = hpCut > 25; sceneLpOn = lpCut < 19000
+        if sceneHpOn { sceneHp.set(.hp, hpCut, 0.8, sr) }; if sceneLpOn { sceneLp.set(.lp, lpCut, 0.8, sr) }
+        let kXlo = 1 - exp(-TAU * 250 / sr), kXhi = 1 - exp(-TAU * 3000 / sr)
+        let wood = clickDecayWood
         if eoOn { eoT += blk; if eoT > fspb { outEcho.on = false } } // catch one beat, then let it ring
         if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
         if spiral.on { spiralT = min(1, spiralT + blk / (4 * fspb)) }
@@ -578,7 +678,6 @@ final class Engine {
         let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue], siren = held[FX.siren.rawValue]
         let nzRate = nz ? 1 / (0.25 * fspb) : 1 / fspb
         let lfoStep = TAU / sr * 0.3
-        let clickDecay = exp(-1 / (0.012 * sr)) // a short tick
 
         for i in 0..<frames {
             var l = inL?[i] ?? 0, r = inR?[i] ?? 0
@@ -599,8 +698,8 @@ final class Engine {
                 if d >= 1 { tape.tap(d); l = tape.ol; r = tape.or }
                 let edge = Float(min(p, stutLen - p)); if edge < 64 { l *= edge / 64; r *= edge / 64 } // no clicks at the loop seam
             } else if brakeOn || rewindOn || tapeD > 0 {
-                if brakeOn { tapeRate = max(0, tapeRate - 1 / fspb) }
-                else if rewindOn { tapeRate = max(-4, tapeRate - 5 / (0.75 * fspb)) }
+                if brakeOn { tapeRate = max(1 - relAmt, tapeRate - 1 / fspb) } // lever part-way: slows down part-way
+                else if rewindOn { tapeRate = max(1 - 5 * relAmt, tapeRate - 5 / (0.75 * fspb)) }
                 else { tapeD = 0; tapeRate = 1 }
                 if brakeOn || rewindOn {
                     tapeD = min(Float(tape.n - 8), tapeD + 1 - tapeRate)
@@ -608,16 +707,54 @@ final class Engine {
                     tape.tap(max(1, tapeD)); l = tape.ol * tapeGain; r = tape.or * tapeGain
                 }
             }
+            // X-PAD: drums are made first so FX SOURCE can send them through the effects or around them
+            let bp = beatAt(n)
+            if rolling && rollNext - bp > max(rollDiv, 1) + 0.01 { rollNext = (bp / rollDiv).rounded(.up) * rollDiv } // tempo re-lock jumped: don't wait
+            if rolling && bp >= rollNext {
+                if bp - lastHitBeat > 0.45 * rollDiv { hit() } // too soon after the last hit: skip rather than flam
+                rollNext += rollDiv
+                if rollNext < bp { rollNext = (bp / rollDiv).rounded(.up) * rollDiv }
+            }
+            let step = Int((bp * 4).rounded(.down))
+            if step != lastStep { // OVERDUB loop playback
+                lastStep = step; let s16 = ((step % 16) + 16) % 16
+                var mask = pattern[s16]; if s16 == skipStep { mask &= ~skipMask; skipStep = -1 }
+                if mask != 0 { for bit in 0..<8 where mask & (1 << bit) != 0 { oneShot(bit < 4 ? bit : bit + 6, k[0]) } }
+            }
+            var ds: Float = 0
+            for v in 0..<voices.count where voices[v].live {
+                let b = drums[voices[v].buf], p = Int(voices[v].p)
+                if p + 1 >= b.count { voices[v].live = false; continue }
+                let smp = (b[p] + (b[p + 1] - b[p]) * (voices[v].p - Float(p))) * voices[v].g
+                let isDrum = voices[v].buf < 4 || voices[v].buf >= 10
+                if !(isDrum && xMute) { ds += smp } // MUTE silences the X-PAD, it keeps counting
+                voices[v].p += voices[v].rate
+                if voices[v].fading { voices[v].g *= 0.997; if voices[v].g < 1e-4 { voices[v].live = false } }
+            }
+            // FX SOURCE: the song and/or the drums go through Isolate and Scene FX; the rest goes around them
+            let byL = (inputFX ? 0 : l) + (xpadFX ? 0 : ds), byR = (inputFX ? 0 : r) + (xpadFX ? 0 : ds)
+            l = (inputFX ? l : 0) + (xpadFX ? ds : 0); r = (inputFX ? r : 0) + (xpadFX ? ds : 0)
             // echo out: catch the last beat in an echo, fade the song out under it
             outEcho.step(l, r, Float(0.75 * spb), 0.72)
             revDn.step(l, r, 0) // reverb down catches the music before it fades
             let duck = eoOn || rvDnOn
-            dryG += ((duck ? 0 : 1) - dryG) * (duck ? (rvDnOn ? 1 / fspb : 4 / fspb) : 0.002)
+            let duckTo: Float = eoOn ? 1 - relAmt : 0
+            dryG += ((duck ? duckTo : 1) - dryG) * (duck ? (rvDnOn ? 1 / fspb : 4 / fspb) : 0.002)
             if dryG < 0.999 { l *= dryG; r *= dryG }
             // dry path: DJ filter, riser HPF, tremolo
             if djOn { l = djf.L(l); r = djf.R(r) }
             if riser > 0 { l = riserHp.L(l); r = riserHp.R(r) }
-            let bp = beatAt(n)
+            // ISOLATE FX: split into low / mid / high and treat each band by its knob
+            if isoOn && (iso[0] != 0 || iso[1] != 0 || iso[2] != 0) {
+                xLoL += kXlo * (l - xLoL); xLoR += kXlo * (r - xLoR); xHiL += kXhi * (l - xHiL); xHiR += kXhi * (r - xHiR)
+                let bands: [(Float, Float)] = [(xLoL, xLoR), (xHiL - xLoL, xHiR - xLoR), (l - xHiL, r - xHiR)]
+                var ol: Float = 0, orr: Float = 0
+                for b in 0..<3 { let (bl, br) = isoBand(b, bands[b].0, bands[b].1, bp); ol += bl; orr += br }
+                l = ol; r = orr
+            } else { xLoL = l; xLoR = r; xHiL = l; xHiR = r }
+            // Scene FX HPF / LPF Echo sweeps
+            if sceneHpOn { l = sceneHp.L(l); r = sceneHp.R(r) }
+            if sceneLpOn { l = sceneLp.L(l); r = sceneLp.R(r) }
             tremEnv += ((trem ? 1 : 0) - tremEnv) * 0.002
             if tremEnv > 1e-4 { let g = 1 - tremEnv * (0.5 - 0.5 * tanh(sin(TAU * Float((bp * 4).truncatingRemainder(dividingBy: 1))) * 6)); l *= g; r *= g }
             var yl = l, yr = r
@@ -632,20 +769,7 @@ final class Engine {
             let sh = oct.step(shimFb) * 0.3; shim.step(l, r, sh); shimFb = (shim.ol + shim.or) * 0.5
             yl += (delay.ol + spiral.ol + dub.ol + rev.ol + shim.ol) * wet
             yr += (delay.or + spiral.or + dub.or + rev.or + shim.or) * wet
-            // drum rolls
-            if rolling && rollNext - bp > max(rollDiv, 1) + 0.01 { rollNext = (bp / rollDiv).rounded(.up) * rollDiv } // tempo re-lock jumped: don't wait
-            if rolling && bp >= rollNext {
-                if bp - lastHitBeat > 0.45 * rollDiv { hit() } // too soon after the last hit: skip rather than flam
-                rollNext += rollDiv
-                if rollNext < bp { rollNext = (bp / rollDiv).rounded(.up) * rollDiv }
-            }
-            for v in 0..<voices.count where voices[v].live {
-                let b = drums[voices[v].buf], p = Int(voices[v].p)
-                if p + 1 >= b.count { voices[v].live = false; continue }
-                let s = (b[p] + (b[p + 1] - b[p]) * (voices[v].p - Float(p))) * voices[v].g
-                yl += s; yr += s; voices[v].p += voices[v].rate
-                if voices[v].fading { voices[v].g *= 0.997; if voices[v].g < 1e-4 { voices[v].live = false } }
-            }
+            yl += byL; yr += byR // what FX SOURCE sent around the effects
             // siren: rises and falls over two beats while held
             sirenEnv += ((siren ? 1 : 0) - sirenEnv) * 0.003
             if sirenEnv > 1e-4 {
@@ -670,9 +794,11 @@ final class Engine {
             var click: Float = 0
             if metro {
                 let bi = bp.rounded(.down)
-                if bi != lastClickBeat { lastClickBeat = bi; clickEnv = 1; clickPh = 0; clickFreq = Int(bi).quotientAndRemainder(dividingBy: 4).remainder == 0 ? 2000 : 1200 }
+                if bi != lastClickBeat { lastClickBeat = bi; clickEnv = 1; clickPh = 0; clickFreq = Int(bi).quotientAndRemainder(dividingBy: 4).remainder == 0 ? 1100 : 800 }
             }
-            if clickEnv > 1e-4 { clickPh += clickFreq / sr; click = sin(TAU * clickPh) * clickEnv * metroVol * 0.6; clickEnv *= clickDecay }
+            if clickEnv > 1e-4 { // woodblock: two wooden partials, a quick knock
+                clickPh += clickFreq / sr; click = (sin(TAU * clickPh) + 0.45 * sin(TAU * clickPh * 2.76)) * clickEnv * clickEnv * metroVol * 0.5; clickEnv *= wood
+            }
             if let co = clickOut { co[i] = click } else if click != 0 { outL[i] += click; outR[i] += click }
             n += 1
         }
