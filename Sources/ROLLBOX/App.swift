@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import UniformTypeIdentifiers
 
 @main enum Main {
     static func main() {
@@ -76,7 +77,7 @@ enum Target {
     }
     static func does(_ t: Int, _ m: Model) -> String {
         switch t {
-        case 0..<8: return m.fx(t).name
+        case 0..<8: return m.padName(t)
         case 100..<108: return KNOBS[t - 100].name.capitalized
         case 200: return "Sets the BPM by hand"
         default: return "Drum sound for rolls"
@@ -115,6 +116,7 @@ final class Model: ObservableObject {
     @Published var demoStyle: BeatStyle = .house
     @Published var demoBpm: Double = 124
     @Published var recordings: [URL] = []
+    @Published var ownPaths: [String] { didSet { UserDefaults.standard.set(ownPaths, forKey: "own") } } // 4 slots, "" = empty
     @Published var playing: URL? = nil
     @Published var playProgress: Double = 0
     @Published var learnTarget: Int? = nil
@@ -154,6 +156,7 @@ final class Model: ObservableObject {
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
         snap = d.object(forKey: "snap") as? Bool ?? true
+        let op = (d.array(forKey: "own") as? [String]) ?? []; ownPaths = op.count == 4 ? op : ["", "", "", ""]
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
         midi.onCC = { [weak self] dev, ch, c, v in DispatchQueue.main.async { self?.midiCC(dev, ch, c, v) } }
@@ -179,6 +182,7 @@ final class Model: ObservableObject {
         for i in 0..<8 { sendKnob(i) }
         send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0))
         bpmText = "···"; lastSound = Date()
+        for k in 0..<4 where !ownPaths[k].isEmpty { if let b = Model.decode(URL(fileURLWithPath: ownPaths[k]), sr: Double(e.sr)) { e.setOwn(k, b) } }
     }
     private func pollAudio() {
         guard !demoOn else { return }
@@ -253,6 +257,41 @@ final class Model: ObservableObject {
 
     // pads: 0-3 rolls, 4-7 effect slots
     func fx(_ i: Int) -> FX { i < 4 ? rolls[i] : slots[i - 4] }
+    func padName(_ i: Int) -> String { name(fx(i)) }
+    func name(_ f: FX) -> String {
+        if let k = f.ownSlot, !ownPaths[k].isEmpty { return URL(fileURLWithPath: ownPaths[k]).deletingPathExtension().lastPathComponent }
+        return f.name
+    }
+
+    // your own sounds: pick an audio file, it goes in a free slot (or the one this pad already uses) and onto the pad
+    func loadOwnSound(forPad i: Int) {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.audio]; panel.message = "Pick a sound (MP3, WAV, AIFF, M4A). The first 20 seconds are used."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let slot = fx(i).ownSlot ?? ownPaths.firstIndex(of: "") ?? 0
+        guard let e = engine ?? Optional(Engine(sampleRate: 48000)), let buf = Model.decode(url, sr: Double(e.sr)) else {
+            NSSound.beep(); return
+        }
+        engine?.setOwn(slot, buf); ownPaths[slot] = url.path; setPad(i, FX.own[slot])
+    }
+    static func decode(_ url: URL, sr: Double) -> [Float]? {
+        guard let f = try? AVAudioFile(forReading: url) else { return nil }
+        let inFmt = f.processingFormat, frames = min(f.length, AVAudioFramePosition(inFmt.sampleRate * 20))
+        guard frames > 0, let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: AVAudioFrameCount(frames)),
+              (try? f.read(into: inBuf, frameCount: AVAudioFrameCount(frames))) != nil,
+              let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 1, interleaved: false),
+              let conv = AVAudioConverter(from: inFmt, to: outFmt),
+              let out = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(Double(frames) * sr / inFmt.sampleRate) + 4096) else { return nil }
+        conv.downmix = true
+        var fed = false, err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .endOfStream; return nil }
+            fed = true; status.pointee = .haveData; return inBuf
+        }
+        guard err == nil, out.frameLength > 0 else { return nil }
+        let x = Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength)))
+        let pk = x.map { abs($0) }.max() ?? 1
+        return pk > 0 ? x.map { $0 * 0.9 / pk } : x
+    }
     func on(_ i: Int, _ src: String) {
         let first = held[i].isEmpty; held[i].insert(src)
         if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true; midi.light(note: lpdNote(i), on: true) }
@@ -586,7 +625,7 @@ struct Pill: View {
     init(_ t: String, fill: Color? = nil, text: Color = .white, height: CGFloat = 36, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.height = height; self.action = action }
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(text).padding(.horizontal, 18).frame(height: height)
+            Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1).fixedSize().foregroundStyle(text).padding(.horizontal, 18).frame(height: height)
                 .background(Capsule().fill(fill ?? CARD2)).overlay(Capsule().stroke(LINE))
         }.buttonStyle(.plain)
     }
@@ -618,7 +657,7 @@ struct TempoCard: View {
         Card("TEMPO", help: "ROLLBOX listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong, TAP along to the beat, or press ÷2 or ×2.") {
             HStack(alignment: .center, spacing: 22) {
                 Text(m.bpmText).font(.system(size: 54, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(m.bpmText == "···" ? FAINT : .white).frame(width: 170, alignment: .leading)
+                    .foregroundStyle(m.bpmText == "···" ? FAINT : .white).frame(width: 150, alignment: .leading)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
                         Circle().fill(m.locked ? OK : Color.orange).frame(width: 8, height: 8)
@@ -745,12 +784,16 @@ struct PadView: View {
                         ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
                     } else {
                         ForEach(FX.groups, id: \.0) { g in Section(g.0) { ForEach(g.1, id: \.self) { c in Button(c.name) { m.setPad(i, c) } } } }
+                        Section("Your sounds") {
+                            ForEach(FX.own.filter { !m.ownPaths[$0.ownSlot!].isEmpty }, id: \.self) { c in Button(m.name(c)) { m.setPad(i, c) } }
+                            Button("Load a sound file…") { m.loadOwnSound(forPad: i) }
+                        }
                     }
                 } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
             }
             Spacer()
-            Text(f.name).font(.system(size: 16, weight: .semibold))
+            Text(m.padName(i)).font(.system(size: 16, weight: .semibold)).lineLimit(1)
         }
         .foregroundStyle(on ? txt : .white)
         .padding(16)
@@ -767,7 +810,7 @@ struct PadView: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { _ in if !pressed { pressed = true; m.on(i, "mouse") } }
             .onEnded { _ in pressed = false; m.off(i, "mouse") })
-        .explains("\(f.name): \(f.help)", m)
+        .explains("\(m.padName(i)): \(f.help)", m)
     }
 }
 
