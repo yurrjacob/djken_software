@@ -6,6 +6,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with: { submodules: recursive }
       - name: Build
         run: swift build -c release --arch arm64 --arch x86_64
       - name: Self-test

@@ -262,7 +262,7 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll, link }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -273,6 +273,9 @@ final class Engine {
     var tapMode = false, mult: Double = 1, clockBpm: Double = 0
     var snap = true // rolls wait for the next beat before they start
     var oneRoll = true // a new roll pad takes over the running roll in step, instead of starting over
+    var linkClock: LinkClock? // set by the app; used when linked is true
+    var linked = false // rekordbox is in the Link session: its beats are the grid
+    var linkAhead: Int64 = 12_000 // microseconds between now and when this block is heard
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
@@ -356,11 +359,12 @@ final class Engine {
         case .auto: tapMode = false; taps = 0; mult = 1
         case .scale: mult *= e.a; let bp = beatAt(n); bpm = clampd(bpm * e.a, 60, 200); gridBeat = bp; gridT0 = n - offset
         case .clock: clockBpm = e.a
-        case .grid: if !tapMode { anchor(e.a, e.b, keep: 0.4) }
+        case .grid: if !tapMode && !linked { anchor(e.a, e.b, keep: 0.4) } // Link wins over listening
         case .tap: tap(lat: e.a)
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
         case .oneRoll: oneRoll = e.a > 0
+        case .link: linked = e.a > 0; if linked { tapMode = false }
         case .setBpm: let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
         case .none: break
         }
@@ -493,6 +497,11 @@ final class Engine {
             for k in 0..<4 where pendingOwn[k] != nil { drums[6 + k] = pendingOwn[k]!; pendingOwn[k] = nil } // ponytail: the old buffer is freed on the audio thread, once per load
             os_unfair_lock_unlock(lock)
             for i in 0..<c { handle(local[i]) }
+        }
+        if linked, let lc = linkClock {
+            // take the grid straight from Link for the first sample of this block (drum timing still shifts it)
+            let (b, t) = lc.now(ahead: linkAhead)
+            if t > 20 { bpm = clampd(t, 40, 250); gridBeat = b; gridT0 = n }
         }
         let spb = self.spb
         let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.72

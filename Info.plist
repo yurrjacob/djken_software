@@ -11,5 +11,6 @@
 <key>LSMinimumSystemVersion</key><string>14.2</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>ROLLBOX uses Ableton Link on your Mac to stay exactly in time with rekordbox.</string>
 <key>NSAudioCaptureUsageDescription</key><string>ROLLBOX listens to rekordbox so it can add rolls and effects to your mix.</string>
 </dict></plist>

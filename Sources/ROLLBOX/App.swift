@@ -131,7 +131,9 @@ final class Model: ObservableObject {
     @Published var oneRoll: Bool { didSet { UserDefaults.standard.set(oneRoll, forKey: "oneRoll"); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)) } }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
 
-    let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater()
+    let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater(), link = LinkClock()
+    @Published var linkPeers = 0
+    @Published var useLink: Bool { didSet { UserDefaults.standard.set(useLink, forKey: "useLink"); link.enable(useLink); pushLink() } }
     private(set) var engine: Engine?
     @Published var idleOn = false // no rekordbox, no test beat: pads still play on the Mac's speakers
     private var tempo: Tempo?
@@ -159,6 +161,7 @@ final class Model: ObservableObject {
         timing = d.object(forKey: "timing") as? Double ?? 0
         snap = d.object(forKey: "snap") as? Bool ?? true
         oneRoll = d.object(forKey: "oneRoll") as? Bool ?? true
+        useLink = d.object(forKey: "useLink") as? Bool ?? true
         let op = (d.array(forKey: "own") as? [String]) ?? []; ownPaths = op.count == 4 ? op : ["", "", "", ""]
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
@@ -169,6 +172,7 @@ final class Model: ObservableObject {
             self?.midiDevices = names
         } }
         midi.start()
+        link.enable(useLink)
         if setups.isEmpty { setups = [Setup(name: "Main", slots: slots.map(\.rawValue), knobs: knobs, rolls: rolls.map(\.rawValue))] }
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollAudio() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.refresh() })
@@ -182,6 +186,7 @@ final class Model: ObservableObject {
 
     private func attach(_ e: Engine) {
         engine = e
+        e.linkClock = link; e.post(Event(kind: .link, a: linked ? 1 : 0))
         let t = Tempo(engine: e); tempo = t
         analysis?.cancel()
         let a = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
@@ -193,7 +198,11 @@ final class Model: ObservableObject {
         if recording { recRead = e.recW; send(Event(kind: .rec, a: 1)) } // and keep recording without a glitch
         for k in 0..<4 where !ownPaths[k].isEmpty { if let b = Model.decode(URL(fileURLWithPath: ownPaths[k]), sr: Double(e.sr)) { e.setOwn(k, b) } }
     }
+    // linked = Link is on and someone else (rekordbox) is in the session; the test beat keeps its own tempo
+    var linked: Bool { useLink && linkPeers > 0 && !demoOn }
+    private func pushLink() { send(Event(kind: .link, a: linked ? 1 : 0)) }
     private func pollAudio() {
+        let p = link.peers; if p != linkPeers { linkPeers = p; pushLink() }
         guard !demoOn else { return }
         io.poll()
         switch io.state {
@@ -206,6 +215,7 @@ final class Model: ObservableObject {
         }
     }
     func toggleDemo() {
+        defer { pushLink() }
         if demoOn {
             demo.stop(); demoOn = false; engine = nil; pollAudio()
         } else {
@@ -220,7 +230,9 @@ final class Model: ObservableObject {
     }
     func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
     func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoStyle.bpm }
-    func setBpm(_ b: Double) { send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
+    func setBpm(_ b: Double) {
+        if linked { link.setTempo(min(200, max(60, b))); return } // with Link, typing a BPM sets everyone's tempo
+        send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
 
     // recordings live in Music/ROLLBOX; the Recordings page lists and plays them
     var recDir: URL { FileManager.default.urls(for: .musicDirectory, in: .userDomainMask)[0].appendingPathComponent("ROLLBOX") }
@@ -256,10 +268,10 @@ final class Model: ObservableObject {
     private func refresh() {
         if clockOn && Date().timeIntervalSince(lastClock) > 1 { clockOn = false; send(Event(kind: .clock, a: 0)) }
         guard let e = engine else { return }
-        let showing = e.locked || e.tapMode || e.clockBpm > 0 || idleOn
+        let showing = e.locked || e.tapMode || e.clockBpm > 0 || idleOn || e.linked
         if showing || bpmText != "···" { bpmText = String(format: "%.1f", e.bpm) }
         tapMode = e.tapMode; locked = showing
-        stateText = idleOn && !e.tapMode ? "NO MUSIC" : e.tapMode ? "SET BY HAND" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
+        stateText = e.linked ? "SYNCED TO REKORDBOX" : idleOn && !e.tapMode ? "NO MUSIC" : e.tapMode ? "SET BY HAND" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
         let b = e.statBeat, f = b - b.rounded(.down)
         beat = f < 0.4 ? ((Int(b.rounded(.down)) % 4) + 4) % 4 : -1
         if e.pkIn > 0.003 { lastSound = Date() }; e.pkIn = 0
@@ -697,7 +709,7 @@ struct PlayPage: View {
 struct TempoCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card("TEMPO", help: "ROLLBOX listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
+        Card("TEMPO", help: "With Link on (Settings), ROLLBOX uses rekordbox's own beat grid, so rolls land exactly on the beats you see in rekordbox. Otherwise it listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
             HStack(alignment: .center, spacing: 22) {
                 BpmField(text: m.bpmText, size: 54, width: 150) { m.setBpm($0) }
                     .explains("Click the BPM to type it in yourself (60 to 200). Press AUTO to go back to finding it automatically.", m)
@@ -1105,6 +1117,10 @@ struct SettingsPage: View {
                     }
                 }
                 note("Leave this alone unless the drum rolls sound slightly off. Play Test beat or a track, hold a roll: if the drums come in just after the kick, press Earlier. If they come in just before it, press Later.")
+                row("Sync") {
+                    Toggle(isOn: $m.useLink) { Text("Sync to rekordbox's beat grid (Ableton Link)").foregroundStyle(.white) }.toggleStyle(.switch)
+                }
+                note(m.useLink ? (m.linkPeers > 0 ? "Connected. Rolls follow rekordbox's grid exactly." : "Waiting for rekordbox. In rekordbox, click LINK at the top of the screen, then LINK on each deck you play.") : "Off: ROLLBOX finds the beat by listening to the music.")
                 row("Audio access") { Pill("Open permission settings", height: 32) { NSWorkspace.shared.open(PERMISSION_URL) } }
                 note("If ROLLBOX can't hear rekordbox, switch ROLLBOX on under Screen & System Audio Recording.")
             }
