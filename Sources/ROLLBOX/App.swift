@@ -669,7 +669,7 @@ struct BpmField: View {
                     .padding(.horizontal, 4)
                     .background(RoundedRectangle(cornerRadius: size * 0.15).stroke(Color.white.opacity(0.35)))
             } else {
-                Text(text).foregroundStyle(text == "···" ? FAINT : .white)
+                Text(text).foregroundStyle(text == "···" ? FAINT : .white).lineLimit(1).minimumScaleFactor(0.5) // shrink, never cut off
                     .onTapGesture { draft = text == "···" ? "" : text; editing = true; DispatchQueue.main.async { focused = true } }
                     .help("Click to type a BPM")
             }
@@ -697,9 +697,9 @@ struct PlayPage: View {
     var body: some View {
         VStack(spacing: 24) {
             HStack(spacing: 24) {
-                TempoCard().frame(width: 420)
-                DrumCard()
-                ConnectionsCard().frame(width: 420)
+                TempoCard().frame(width: 400)
+                DrumCard().frame(width: 380)
+                ConnectionsCard()
             }.frame(height: 170)
             HStack(spacing: 24) {
                 PadsCard()
@@ -714,8 +714,8 @@ struct TempoCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
         Card("TEMPO", help: "With Link on (Settings), ROLLBOX uses rekordbox's own beat grid, so rolls land exactly on the beats you see in rekordbox. Otherwise it listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
-            HStack(alignment: .center, spacing: 22) {
-                BpmField(text: m.bpmText, size: 54, width: 150) { m.setBpm($0) }
+            HStack(alignment: .center, spacing: 18) {
+                BpmField(text: m.bpmText, size: 48, width: 140) { m.setBpm($0) }
                     .explains("Click the BPM to type it in yourself (60 to 200). Press AUTO to go back to finding it automatically.", m)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
@@ -777,7 +777,7 @@ struct ConnectionsCard: View {
                     Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : m.audioText)
                     if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link).font(.system(size: 13)) }
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Pill(m.demoOn ? "■  Stop" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
                         .explains("Plays a built-in beat through your Mac's speakers so you can try every pad and knob without rekordbox.", m)
                     Menu {
