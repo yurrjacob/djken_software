@@ -882,10 +882,10 @@ struct KnobView: View {
             }
             .frame(width: 56, height: 56)
             .contentShape(Circle())
-            .gesture(DragGesture(minimumDistance: 0)
+            // drag needs a little movement, so a double-click gets through to reset
+            .gesture(DragGesture(minimumDistance: 2)
                 .onChanged { g in if start == nil { start = v }; m.setKnob(i, start! - g.translation.height / 180) }
                 .onEnded { _ in start = nil })
-            .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
             HStack(spacing: 5) {
                 Text(KNOBS[i].name).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(DIM).lineLimit(1).fixedSize()
                 HelpDot(KNOB_HELP[i]).scaleEffect(0.85)
@@ -893,7 +893,9 @@ struct KnobView: View {
             Text("K\(i + 1)").font(.system(size: 10, weight: .medium)).foregroundStyle(FAINT)
         }
         .frame(maxWidth: .infinity)
-        .explains("K\(i + 1) \(KNOBS[i].name.capitalized): \(KNOB_HELP[i])", m)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
+        .explains("K\(i + 1) \(KNOBS[i].name.capitalized): \(KNOB_HELP[i]) Double-click to reset.", m)
     }
 }
 
