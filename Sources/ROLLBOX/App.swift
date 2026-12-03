@@ -191,7 +191,7 @@ final class Model: ObservableObject {
         let ok: [Set<FX>] = [Set(FX.groups[0].1), Set(FX.groups[1].1), [.noise], Set(FX.groups[2].1)]
         slots = (0..<4).map { i in saved.count == 4 && ok[i].contains(saved[i]) ? saved[i] : rmxDefaults[i] }
         let savedRolls = ((d.array(forKey: "rolls") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
-        rolls = savedRolls.count == 4 ? savedRolls.map { $0 == .r32 ? .r16 : $0 } : [.r1, .r2, .r4, .r8]
+        rolls = savedRolls.count == 4 ? savedRolls.map { $0 == .r32 ? .r16 : $0 } : [.r2, .r4, .r8, .r16]
         midiMap = ((d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]).filter { $0.key.contains(":") } // drop the old format
         setups = (d.data(forKey: "setups").flatMap { try? JSONDecoder().decode([Setup].self, from: $0) }) ?? []
         setupName = d.string(forKey: "setup") ?? "Main"
@@ -1041,6 +1041,7 @@ struct PadView: View {
     @EnvironmentObject var m: Model
     let i: Int
     var alt: String? = nil // what the pad does in PROG CHNG mode (LPD8 model view)
+    var height: CGFloat = 124
     @State private var pressed = false
     var body: some View {
         let on = m.padsOn[i], f = i == 6 ? FX.noise : m.fx(i), txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
@@ -1049,9 +1050,8 @@ struct PadView: View {
                 Group {
                     if i < 4 { RollGlyph(fx: f) } else { Image(systemName: i == 6 ? "slider.vertical.3" : f.icon).font(.system(size: 17, weight: .semibold)) }
                 }.foregroundStyle(on ? txt : m.accent)
-                if i >= 4 { Text(PAD_ROLES[i - 4].uppercased()).font(.system(size: 10, weight: .bold)).tracking(1).opacity(on ? 0.8 : 0.45).lineLimit(1).fixedSize() }
                 Spacer()
-                Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.7 : 0.35)
+                Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.7 : 0.35).lineLimit(1).fixedSize()
                 Menu {
                     if i < 4 {
                         ForEach(FX.rollChoices, id: \.self) { c in Button(c.name) { m.setPad(i, c) } }
@@ -1065,12 +1065,13 @@ struct PadView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().padding(.leading, 4)
             }
             Spacer()
+            if i >= 4 { Text(PAD_ROLES[i - 4].uppercased()).font(.system(size: 10, weight: .bold)).tracking(1).opacity(on ? 0.8 : 0.45).padding(.bottom, 2) }
             Text(m.padName(i)).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             if let alt { Text(alt).font(.system(size: 10, weight: .semibold)).opacity(on ? 0.7 : 0.4).lineLimit(1).padding(.top, 4) }
         }
         .foregroundStyle(on ? txt : .white)
         .padding(16)
-        .frame(maxWidth: .infinity).frame(height: 124)
+        .frame(maxWidth: .infinity).frame(height: height)
         .background(
             RoundedRectangle(cornerRadius: 18)
                 .fill(on ? AnyShapeStyle(LinearGradient(colors: [m.accent.mix(.white, 0.2), m.accent.mix(.black, 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -1104,14 +1105,13 @@ struct LPD8Card: View {
                 RollTogglesStacked()
             }.frame(width: 150)
             VStack(spacing: 14) {
-                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0, alt: progAlt[$0]) } }
-                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0, alt: progAlt[$0]) } }
+                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0, alt: progAlt[$0], height: 176) } }
+                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0, alt: progAlt[$0], height: 176) } }
             }
             VStack(spacing: 4) {
                 Text("SCENE FX · PITCH").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
                 HStack(spacing: 4) { ForEach(0..<4, id: \.self) { KnobView(i: $0) } }
-                Spacer(minLength: 10)
-                Text("ISOLATE · DRUM LEVEL").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
+                Text("ISOLATE · DRUM LEVEL").padding(.top, 34).font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
                 HStack(spacing: 4) { ForEach(4..<8, id: \.self) { KnobView(i: $0) } }
             }.frame(width: 330)
         }
