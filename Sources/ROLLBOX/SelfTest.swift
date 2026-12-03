@@ -62,6 +62,25 @@ enum SelfTest {
                                                                  (14.0, Event(kind: .padOff, id: r2)), (14.6, Event(kind: .padOff, id: r4)), (16.0, Event(kind: .padOff, id: r8))])
         let later = g.hits.filter { $0 > 13.3 && $0 < 15.9 }, gapsG = zip(later.dropFirst(), later).map { $0 - $1 }
         expect(gapsG.allSatisfy { abs($0 - beat / 2) < 0.01 }, "letting go of the pads underneath keeps the 1/8 roll steady (gaps \(gapsG.map { Int($0 * 1000) }) ms)")
+        // press/release order checks: run events through a live engine and look at its state
+        func after(_ evs: [(FX, Bool)]) -> Engine {
+            let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+            for _ in 0..<20 { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512) }
+            for (f, on) in evs { e.post(Event(kind: on ? .padOn : .padOff, id: f.rawValue)); for _ in 0..<8 { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512) } }
+            return e
+        }
+        expect(after([(.hpfecho, true), (.hpfecho, true), (.hpfecho, false)]).hpf.on, "same effect on two pads: letting go of one keeps it on")
+        expect(!after([(.hpfecho, true), (.hpfecho, true), (.hpfecho, false), (.hpfecho, false)]).hpf.on, "same effect on two pads: letting go of both turns it off")
+        expect(after([(.brake, true), (.rewind, true), (.rewind, false)]).brakeOn, "brake still held after letting go of rewind keeps braking")
+        let st = after([(.stut4, true), (.stut8, true), (.stut8, false)])
+        expect(st.stutOn && abs(st.stutLen - 0.25 * st.spb) < 1, "stutter 1/4 still held after letting go of 1/8 keeps stuttering at 1/4")
+        expect(after([(.riser, true), (.buildup, true), (.buildup, false)]).riserOn, "white noise still held after the build-up ends keeps rising")
+        expect(after([(.buildup, true), (.riser, true), (.riser, false)]).riserOn, "build-up keeps its noise when white noise is let go")
+        let bu = after([(.buildup, true), (.r4, true), (.r4, false)])
+        expect(bu.rolling && bu.buildOn, "letting go of a roll pad during a build-up keeps the build-up rolling")
+        let br = after([(.r8, true), (.buildup, true), (.buildup, false)])
+        expect(br.rolling && br.rollDiv == 0.5, "after the build-up, the held 1/8 pad rolls at 1/8 again")
+        expect(!after([(.r4, true), (.r8, true), (.r4, false), (.r8, false)]).rolling, "letting go of every roll pad stops the roll")
         return ok
     }
 }

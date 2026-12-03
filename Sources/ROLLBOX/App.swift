@@ -164,7 +164,10 @@ final class Model: ObservableObject {
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
         midi.onCC = { [weak self] dev, ch, c, v in DispatchQueue.main.async { self?.midiCC(dev, ch, c, v) } }
         midi.onClock = { [weak self] b in DispatchQueue.main.async { self?.lastClock = Date(); self?.clockOn = true; self?.send(Event(kind: .clock, a: b)) } }
-        midi.onDevices = { [weak self] names in DispatchQueue.main.async { self?.midiDevices = names } }
+        midi.onDevices = { [weak self] names in DispatchQueue.main.async {
+            if let old = self?.midiDevices, old != names { self?.releaseAll { !$0.hasPrefix("key-") && $0 != "mouse" } } // a controller came or went: nothing stays stuck on
+            self?.midiDevices = names
+        } }
         midi.start()
         if setups.isEmpty { setups = [Setup(name: "Main", slots: slots.map(\.rawValue), knobs: knobs, rolls: rolls.map(\.rawValue))] }
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollAudio() })
@@ -173,6 +176,7 @@ final class Model: ObservableObject {
         updater.startChecking()
         loadRecordings()
         NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] ev in self?.key(ev) == true ? nil : ev }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.releaseAll { $0.hasPrefix("key-") || $0 == "mouse" } }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.io.stop(); self?.demo.stop() }
     }
 
@@ -185,6 +189,8 @@ final class Model: ObservableObject {
         for i in 0..<8 { sendKnob(i) }
         send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0)); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0))
         bpmText = "···"; lastSound = Date()
+        for i in 0..<8 where !held[i].isEmpty { send(Event(kind: .padOn, id: fx(i).rawValue)) } // keep held pads going on the new sound source
+        if recording { recRead = e.recW; send(Event(kind: .rec, a: 1)) } // and keep recording without a glitch
         for k in 0..<4 where !ownPaths[k].isEmpty { if let b = Model.decode(URL(fileURLWithPath: ownPaths[k]), sr: Double(e.sr)) { e.setOwn(k, b) } }
     }
     private func pollAudio() {
@@ -314,6 +320,8 @@ final class Model: ObservableObject {
         if i < 4 { rolls[i] = f; UserDefaults.standard.set(rolls.map(\.rawValue), forKey: "rolls") }
         else { slots[i - 4] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots") }
     }
+    // let go of every pad held by a matching source (a key, the mouse, a MIDI controller)
+    func releaseAll(_ match: (String) -> Bool) { for i in 0..<8 { for src in held[i] where match(src) { off(i, src) } } }
     func setKnob(_ i: Int, _ v: Double) {
         knobs[i] = min(1, max(0, v)); sendKnob(i)
         UserDefaults.standard.set(knobs, forKey: "knobs")
