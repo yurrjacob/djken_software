@@ -67,3 +67,32 @@ final class Tempo {
         e.post(Event(kind: .grid, a: t0, b: bpm))
     }
 }
+
+// BPM of a whole song file, for practising over your own tracks.
+// Onset strength every 5 ms, then a comb over its autocorrelation from 70 to 180 BPM.
+// ponytail: one tempo for the whole song; songs that change tempo get their average-ish beat.
+func detectBPM(_ x: [Float], sr: Double) -> Double? {
+    let hop = max(1, Int(sr / 200)), skip = x.count > Int(sr * 60) ? Int(sr * 20) : 0 // skip a quiet intro on long songs
+    let n = min((x.count - skip) / hop, 200 * 120)
+    guard n > 200 * 8 else { return nil }
+    var env = [Float](repeating: 0, count: n), prev: Float = 0
+    for i in 0..<n {
+        var e: Float = 0; let o = skip + i * hop
+        for j in 0..<hop { let v = x[o + j]; e += v * v }
+        let l = log(1 + 1000 * e / Float(hop)); env[i] = max(0, l - prev); prev = l
+    }
+    let mean = env.reduce(0, +) / Float(n); for i in 0..<n { env[i] -= mean }
+    let maxLag = 4 * 172 + 2
+    var ac = [Float](repeating: 0, count: maxLag + 1)
+    for lag in 1...maxLag { var s: Float = 0; for i in 0..<(n - lag) { s += env[i] * env[i + lag] }; ac[lag] = s / Float(n - lag) }
+    func at(_ l: Double) -> Float { let i = Int(l), f = Float(l - Double(i)); return i + 1 > maxLag ? 0 : ac[i] + (ac[i + 1] - ac[i]) * f }
+    var best = 0.0, bestS = -Float.infinity
+    for t in stride(from: 70.0, through: 180.0, by: 0.05) {
+        let L = 12000 / t
+        let s = at(L) + 0.5 * at(2 * L) + 0.25 * at(4 * L) + 0.25 * at(L / 2)
+        if s > bestS { bestS = s; best = t }
+    }
+    guard best > 0 else { return nil }
+    while best < 85 { best *= 2 }; while best > 170 { best /= 2 } // DJ range
+    let r = best.rounded(); return abs(best - r) < 0.35 ? r : (best * 10).rounded() / 10
+}

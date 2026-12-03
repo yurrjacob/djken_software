@@ -223,6 +223,11 @@ enum SelfTest {
         }
         let lg = zip(lh.dropFirst(2), lh.dropFirst()).map { $0 - $1 }, lbeat = 60 / bb.bpm
         expect(lg.count > 20 && lg.allSatisfy { abs($0 / (lbeat / 2) - 1) < 0.01 }, "Link-locked 1/8 roll is evenly spaced (\(lg.count) gaps)")
+        for st in BeatStyle.allCases { // song BPM detection for practice tracks
+            let one = DemoPlayer.makeLoop(st, sr: 44100); var song: [Float] = []; while song.count < 44100 * 40 { song += one }
+            let got = detectBPM(song, sr: 44100) ?? 0
+            expect(abs(got - st.bpm) < 0.6, "detects a \(Int(st.bpm)) BPM song (got \(got))")
+        }
         la.enable(false); lb.enable(false)
         return ok
     }

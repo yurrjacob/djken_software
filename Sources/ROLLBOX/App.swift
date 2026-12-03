@@ -173,6 +173,7 @@ final class Model: ObservableObject {
     }
     @Published var practiceName: String? = nil
     private var practiceLoop: [Float]? = nil
+    private var practiceBpm = 120.0
     @Published var audioText = "Open rekordbox"
     @Published var audioOK = false
     @Published var audioSilent = false
@@ -320,11 +321,16 @@ final class Model: ObservableObject {
     func pickPractice() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.audio]; panel.message = "Pick a song to practise with (the first 10 minutes are used)."
         guard panel.runModal() == .OK, let url = panel.url, let x = Model.decode(url, sr: demo.outputRate, seconds: 600) else { return }
-        practiceLoop = x; practiceName = url.deletingPathExtension().lastPathComponent; demoBpm = 120
+        practiceLoop = x; practiceName = url.deletingPathExtension().lastPathComponent
+        practiceBpm = detectBPM(x, sr: demo.outputRate) ?? 120; demoBpm = practiceBpm; demo.rate = 1 // plays at its own tempo; − and + change it from there
         if demoOn { demo.stop(); demoOn = false }; toggleDemo()
     }
+    var beatLabel: String { // song names are cut short so they don't stretch the bar
+        guard let n = practiceName else { return demoStyle.rawValue }
+        return n.count > 11 ? n.prefix(10).trimmingCharacters(in: .whitespaces) + "…" : n
+    }
     func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
-    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / (practiceLoop == nil ? demoStyle.bpm : 120) }
+    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / (practiceLoop == nil ? demoStyle.bpm : practiceBpm) }
     func setBpm(_ b: Double) {
         if linked { link.setTempo(min(200, max(60, b))); return } // with Link, typing a BPM sets everyone's tempo
         send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
@@ -957,10 +963,10 @@ struct ConnectionsCard: View {
                         ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
                         Divider()
                         Button("Practise with your own song…") { m.pickPractice() }
-                    } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 110) }
-                    .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
+                    } label: { Text(m.beatLabel).font(.system(size: 13, weight: .semibold)).lineLimit(1) }
+                    .menuStyle(.borderlessButton).frame(width: 110).padding(.horizontal, 14).frame(height: 32)
                     .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                    .explains("Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Type your song's BPM into the box next to it.", m)
+                    .explains(m.practiceName.map { "Playing \"\($0)\". ROLLBOX found its BPM by itself. Click to pick another beat or song." } ?? "Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Its BPM is found for you.", m)
                     HStack(spacing: 0) {
                         Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
                         BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 13, width: 40) { m.setDemoBpm($0) }
@@ -1080,10 +1086,10 @@ struct QuickBar: View {
                     ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
                     Divider()
                     Button("Practise with your own song…") { m.pickPractice() }
-                } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 96) }
-                .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 12).frame(height: 34)
+                } label: { Text(m.beatLabel).font(.system(size: 13, weight: .semibold)).lineLimit(1) }
+                .menuStyle(.borderlessButton).frame(width: 100).padding(.horizontal, 12).frame(height: 34)
                 .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                .explains("Pick the test beat, or one of your own songs to practise over.", m)
+                .explains(m.practiceName.map { "Playing \"\($0)\". ROLLBOX found its BPM by itself. Click to pick another beat or song." } ?? "Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Its BPM is found for you.", m)
                 Button { m.metro.toggle() } label: {
                     Image(systemName: "metronome.fill").font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
