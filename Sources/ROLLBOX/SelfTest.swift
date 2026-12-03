@@ -99,6 +99,14 @@ enum SelfTest {
             let loud = zip(names, partMax).filter { $0.1 > 0.0002 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
             expect(tail < 0.001, "\(fx.name) fades away after you let go (level after 13 s: \(tail)) \(loud)")
         }
+        // nothing may make sound by itself: every effect off, Space and Feedback at max, silence in, for 10 seconds
+        do {
+            let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+            for k in [3, 4, 5] { e.post(Event(kind: .knob, id: k, a: 1)) }
+            var peak: Float = 0
+            for _ in 0..<(10 * 44100 / 512) { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512); for i in 0..<512 { peak = max(peak, abs(oL[i])) } }
+            expect(peak == 0, "silence in, nothing switched on: total silence out at max Space (peak \(peak))")
+        }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)

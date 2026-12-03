@@ -91,13 +91,13 @@ final class FDN {
     init(sr: Float) {
         self.sr = sr
         len = [1031, 1327, 1523, 1871, 2053, 2311, 2539, 2803].map { Int((Float($0) * sr / 44100).rounded()) }
-        sizes = len.map { $0 * 2 + 2 }
+        sizes = len.map { $0 * 3 + 2 } // room for the biggest space setting (2.4x)
         bufs = sizes.map { let p = UnsafeMutablePointer<Float>.allocate(capacity: $0); p.initialize(repeating: 0, count: $0); return p }
         dly = len; damp = 1 - exp(-TAU * 5000 / sr)
     }
     func config(_ size: Float, _ rt60: Float) {
         for i in 0..<8 {
-            dly[i] = max(8, Int((Float(len[i]) * size).rounded()))
+            dly[i] = min(sizes[i] - 2, max(8, Int((Float(len[i]) * size).rounded()))) // never read outside the buffer
             g[i] = pow(10, -3 * Float(dly[i]) / (sr * rt60))
         }
     }
