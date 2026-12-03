@@ -1,0 +1,51 @@
+import Foundation
+
+// `ROLLBOX --selftest`: runs the engine on a made-up 124 BPM track, the same checks as the web version's tests.
+enum SelfTest {
+    static func track(_ secs: Double, _ a: Double, _ b: Double, changeAt: Double, sr: Double) -> ([Float], [Double]) {
+        let n = Int(secs * sr); var x = [Float](repeating: 0, count: n), kicks: [Double] = []
+        var t = 0.137
+        while t < secs { kicks.append(t); t += 60 / (t < changeAt ? a : b) }
+        for kt in kicks {
+            let s0 = Int((kt * sr).rounded()); var ph = 0.0
+            for i in 0..<Int(sr * 0.3) where s0 + i < n { let tt = Double(i) / sr; ph += 2 * .pi * (50 + 90 * exp(-tt * 30)) / sr; x[s0 + i] += Float(sin(ph) * exp(-tt * 8) * 0.6) }
+            let h = Int(((kt + 30 / (kt < changeAt ? a : b)) * sr).rounded())
+            for i in 0..<Int(sr * 0.05) where h + i < n { x[h + i] += Float.random(in: -1...1) * Float(exp(-Double(i) / sr * 60)) * 0.15 }
+        }
+        for i in 0..<n { x[i] += Float(sin(2 * .pi * 110 * Double(i) / sr) * 0.05) }
+        return (x, kicks)
+    }
+    struct Result { var bpm: Double; var locked: Bool; var hits: [Double]; var peak: Float; var nan: Bool }
+    static func render(_ secs: Double, _ a: Double, _ b: Double, changeAt: Double, events: [(Double, Event)]) -> (Result, [Double]) {
+        let sr = 44100.0, e = Engine(sampleRate: sr), tempo = Tempo(engine: e)
+        let (x, kicks) = track(secs, a, b, changeAt: changeAt, sr: sr)
+        var hits: [Double] = []; e.onHit = { hits.append($0 / sr) }
+        let blk = 512, oL = UnsafeMutablePointer<Float>.allocate(capacity: blk), oR = UnsafeMutablePointer<Float>.allocate(capacity: blk)
+        var pos = 0, nextAnalysis = sr, evs = events.sorted { $0.0 < $1.0 }, peak: Float = 0, nan = false
+        while pos + blk <= x.count {
+            while let f = evs.first, f.0 * sr <= Double(pos) { e.post(f.1); evs.removeFirst() }
+            x.withUnsafeBufferPointer { p in e.process(inL: p.baseAddress! + pos, inR: p.baseAddress! + pos, outL: oL, outR: oR, frames: blk) }
+            for i in 0..<blk { if !oL[i].isFinite { nan = true }; peak = max(peak, abs(oL[i])) }
+            pos += blk
+            if Double(pos) >= nextAnalysis { tempo.analyze(); nextAnalysis += sr }
+        }
+        return (Result(bpm: e.bpm, locked: e.locked, hits: hits, peak: peak, nan: nan), kicks)
+    }
+    static func run() -> Bool {
+        var ok = true
+        func expect(_ c: Bool, _ msg: String) { print((c ? "PASS " : "FAIL ") + msg); if !c { ok = false } }
+        let r4 = FX.r4.rawValue
+        let (a, kicks) = render(20, 124, 124, changeAt: 99, events: [(12.0, Event(kind: .drum, id: 0)), (12.003, Event(kind: .padOn, id: r4)), (16, Event(kind: .padOff, id: r4))])
+        expect(abs(a.bpm - 124) < 0.2 && a.locked, "steady 124 BPM locks (got \(a.bpm))")
+        let errs = a.hits.map { h in kicks.map { abs($0 - h) }.min()! * 1000 }
+        expect(a.hits.count >= 7 && errs.dropFirst().allSatisfy { $0 < 10 }, "roll 1/4 hits land on the kicks (\(errs.map { Int($0) }) ms)")
+        let (b, _) = render(25, 124, 128, changeAt: 10, events: [])
+        expect(abs(b.bpm - 128) < 0.2 && b.locked, "follows a tempo change to 128 (got \(b.bpm))")
+        let all: [FX] = [.hpfecho, .lpfecho, .crushecho, .noise, .trem, .riser, .pitch, .r8, .delay, .spiral, .dub, .reverb, .shimmer]
+        var evs = all.map { (4.0, Event(kind: .padOn, id: $0.rawValue)) }
+        evs += [0, 3, 4, 5].map { (4.0, Event(kind: .knob, id: $0, a: 1)) }; evs.append((4.0, Event(kind: .knob, id: 6, a: 0.9)))
+        let (c, _) = render(14, 126, 126, changeAt: 99, events: evs)
+        expect(!c.nan && c.peak <= 1, "every effect at once stays clean (peak \(c.peak))")
+        return ok
+    }
+}

@@ -1,0 +1,27 @@
+name: Build ROLLBOX
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: swift build -c release --arch arm64 --arch x86_64
+      - name: Self-test
+        run: .build/apple/Products/Release/ROLLBOX --selftest
+      - name: Make the app
+        run: |
+          APP=ROLLBOX.app
+          mkdir -p $APP/Contents/MacOS
+          cp .build/apple/Products/Release/ROLLBOX $APP/Contents/MacOS/
+          cp Info.plist $APP/Contents/
+          codesign --force --deep -s - $APP
+          ditto -c -k --keepParent $APP ROLLBOX.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: ROLLBOX, path: ROLLBOX.zip }
+      - name: Publish download
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest ROLLBOX.zip --title "ROLLBOX (latest)" --notes "Download ROLLBOX.zip, unzip, drag ROLLBOX to Applications."

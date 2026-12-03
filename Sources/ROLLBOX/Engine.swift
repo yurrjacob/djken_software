@@ -1,0 +1,401 @@
+import Foundation
+import os
+
+// The effects engine. Runs on the audio thread: no allocation, no locks that wait.
+// Ported from the tested web version; same maths, same numbers.
+
+let TAU = Float.pi * 2
+@inline(__always) func clampf(_ x: Float, _ a: Float, _ b: Float) -> Float { x < a ? a : (x > b ? b : x) }
+@inline(__always) func clampd(_ x: Double, _ a: Double, _ b: Double) -> Double { x < a ? a : (x > b ? b : x) }
+
+struct Biquad {
+    enum Kind { case lp, hp, bp }
+    var b0: Float = 1, b1: Float = 0, b2: Float = 0, a1: Float = 0, a2: Float = 0
+    var s1: Float = 0, s2: Float = 0, t1: Float = 0, t2: Float = 0
+    mutating func set(_ k: Kind, _ freq: Float, _ q: Float, _ sr: Float) {
+        let f = clampf(freq, 10, sr * 0.45)
+        let w = TAU * f / sr, c = cos(w), s = sin(w), a = s / (2 * q), a0 = 1 + a
+        var x0: Float, x1: Float, x2: Float
+        switch k {
+        case .lp: x0 = (1 - c) / 2; x1 = 1 - c; x2 = x0
+        case .hp: x0 = (1 + c) / 2; x1 = -(1 + c); x2 = x0
+        case .bp: x0 = a; x1 = 0; x2 = -a
+        }
+        b0 = x0 / a0; b1 = x1 / a0; b2 = x2 / a0; a1 = -2 * c / a0; a2 = (1 - a) / a0
+    }
+    @inline(__always) mutating func L(_ x: Float) -> Float { let y = b0 * x + s1; s1 = b1 * x - a1 * y + s2; s2 = b2 * x - a2 * y; return y }
+    @inline(__always) mutating func R(_ x: Float) -> Float { let y = b0 * x + t1; t1 = b1 * x - a1 * y + t2; t2 = b2 * x - a2 * y; return y }
+}
+
+final class DelayLine {
+    let n: Int; let l: UnsafeMutablePointer<Float>; let r: UnsafeMutablePointer<Float>
+    var w = 0, ol: Float = 0, or: Float = 0
+    init(_ samples: Int) {
+        n = samples + 4
+        l = .allocate(capacity: n); l.initialize(repeating: 0, count: n)
+        r = .allocate(capacity: n); r.initialize(repeating: 0, count: n)
+    }
+    @inline(__always) func tap(_ d: Float) {
+        var p = Float(w) - d; if p < 0 { p += Float(n) }
+        let i = Int(p), f = p - Float(i), j = i + 1 == n ? 0 : i + 1
+        ol = l[i] + (l[j] - l[i]) * f; or = r[i] + (r[j] - r[i]) * f
+    }
+    @inline(__always) func push(_ a: Float, _ b: Float) { l[w] = a; r[w] = b; w += 1; if w == n { w = 0 } }
+}
+
+// one engine for every echo-type effect; kind decides the colour of the repeats
+final class Echo {
+    enum Kind { case hpf, lpf, crush, clean, spiral, dub }
+    let kind: Kind; let dl: DelayLine
+    var on = false, send: Float = 0, d: Float, a: Float = 0, b: Float = 0, c: Float = 0, e: Float = 0
+    var cnt = 0, hl: Float = 0, hr: Float = 0, ol: Float = 0, or: Float = 0
+    let k140: Float, k250: Float, k900: Float, k1300: Float, k1400: Float
+    init(_ kind: Kind, sr: Float) {
+        self.kind = kind; dl = DelayLine(Int(4.5 * sr)); d = sr * 0.25
+        let op = { (fc: Float) in 1 - exp(-TAU * fc / sr) }
+        k140 = op(140); k250 = op(250); k900 = op(900); k1300 = op(1300); k1400 = op(1400)
+    }
+    @inline(__always) func step(_ il: Float, _ ir: Float, _ dTarget: Float, _ fb: Float) {
+        send += ((on ? 1 : 0) - send) * 0.003
+        d += (dTarget - d) * (kind == .spiral ? 0.0004 : 0.0008)
+        dl.tap(d); var yl = dl.ol, yr = dl.or
+        switch kind {
+        case .hpf: a += k900 * (yl - a); b += k900 * (yr - b); yl -= a; yr -= b
+        case .lpf: a += k1400 * (yl - a); b += k1400 * (yr - b); yl = a; yr = b
+        case .crush:
+            cnt += 1; if cnt >= 6 { cnt = 0; hl = (yl * 12).rounded() / 12; hr = (yr * 12).rounded() / 12 }
+            yl = hl; yr = hr
+        case .dub:
+            a += k1300 * (yl - a); b += k1300 * (yr - b); c += k140 * (a - c); e += k140 * (b - e)
+            yl = tanh((a - c) * 1.5) / 1.5; yr = tanh((b - e) * 1.5) / 1.5
+        case .spiral: a += k250 * (yl - a); b += k250 * (yr - b); yl = tanh(yl - a); yr = tanh(yr - b)
+        case .clean: break
+        }
+        dl.push(il * send + (yl * 0.8 + yr * 0.2) * fb, ir * send + (yr * 0.8 + yl * 0.2) * fb)
+        ol = yl; or = yr
+    }
+}
+
+final class FDN {
+    let len: [Int]; var bufs: [UnsafeMutablePointer<Float>]; var sizes: [Int]
+    var w = [Int](repeating: 0, count: 8), dly = [Int](repeating: 0, count: 8)
+    var g = [Float](repeating: 0, count: 8), lp = [Float](repeating: 0, count: 8), v = [Float](repeating: 0, count: 8)
+    var on = false, send: Float = 0, ol: Float = 0, or: Float = 0
+    let damp: Float, sr: Float
+    init(sr: Float) {
+        self.sr = sr
+        len = [1031, 1327, 1523, 1871, 2053, 2311, 2539, 2803].map { Int((Float($0) * sr / 44100).rounded()) }
+        sizes = len.map { $0 * 2 + 2 }
+        bufs = sizes.map { let p = UnsafeMutablePointer<Float>.allocate(capacity: $0); p.initialize(repeating: 0, count: $0); return p }
+        dly = len; damp = 1 - exp(-TAU * 5000 / sr)
+    }
+    func config(_ size: Float, _ rt60: Float) {
+        for i in 0..<8 {
+            dly[i] = max(8, Int((Float(len[i]) * size).rounded()))
+            g[i] = pow(10, -3 * Float(dly[i]) / (sr * rt60))
+        }
+    }
+    @inline(__always) func step(_ il: Float, _ ir: Float, _ extra: Float) {
+        send += ((on ? 1 : 0) - send) * 0.002
+        var s: Float = 0
+        for i in 0..<8 {
+            var p = w[i] - dly[i]; if p < 0 { p += sizes[i] }
+            lp[i] += damp * (bufs[i][p] - lp[i]); v[i] = lp[i]; s += v[i]
+        }
+        s *= 0.25
+        let inp = ((il + ir) * 0.5 * send + extra) * 0.35
+        for i in 0..<8 {
+            bufs[i][w[i]] = (v[i] - s) * g[i] + ((i & 1) == 1 ? -inp : inp)
+            w[i] += 1; if w[i] == sizes[i] { w[i] = 0 }
+        }
+        ol = (v[0] - v[2] + v[4] - v[6]) * 0.6; or = (v[1] - v[3] + v[5] - v[7]) * 0.6
+    }
+}
+
+final class OctaveUp {
+    let n: Int; let b: UnsafeMutablePointer<Float>; var w = 0, f: Float = 0; let win: Float
+    init(sr: Float) { n = Int(0.2 * sr); b = .allocate(capacity: n); b.initialize(repeating: 0, count: n); win = (0.06 * sr).rounded() }
+    @inline(__always) func rd(_ d: Float) -> Float {
+        var p = Float(w) - d; if p < 0 { p += Float(n) }
+        let i = Int(p), fr = p - Float(i), j = i + 1 == n ? 0 : i + 1
+        return b[i] + (b[j] - b[i]) * fr
+    }
+    @inline(__always) func step(_ x: Float) -> Float {
+        b[w] = x; w += 1; if w == n { w = 0 }
+        f -= 1 / win; if f < 0 { f += 1 }
+        let f2 = (f + 0.5).truncatingRemainder(dividingBy: 1)
+        return rd(1 + f * win) * (1 - abs(2 * f - 1)) + rd(1 + f2 * win) * (1 - abs(2 * f2 - 1))
+    }
+}
+
+// drums: synthesized here, nothing sampled
+func synthDrum(_ name: Int, sr: Float) -> [Float] {
+    let secs: [Float] = [0.5, 0.35, 0.4, 0.15]
+    let len = Int(sr * secs[name]); var o = [Float](repeating: 0, count: len)
+    var bq = Biquad(); var ph: Float = 0
+    if name == 2 { bq.set(.bp, 1200, 1.2, sr) }; if name == 3 { bq.set(.hp, 7000, 0.8, sr) }; if name == 1 { bq.set(.hp, 1200, 0.7, sr) }
+    for i in 0..<len {
+        let t = Float(i) / sr, nz = Float.random(in: -1...1)
+        switch name {
+        case 0: ph += TAU * (46 + 110 * exp(-t * 28)) / sr; o[i] = tanh(1.6 * (sin(ph) * exp(-t * 6) + nz * exp(-t * 350) * 0.25))
+        case 1: ph += TAU * 185 / sr; o[i] = sin(ph) * exp(-t * 22) * 0.55 + bq.L(nz) * exp(-t * 13) * 0.9
+        case 2:
+            var e: Float = 0
+            for s: Float in [0, 0.011, 0.022] where t >= s { e += exp(-(t - s) * 190) }
+            if t >= 0.03 { e += 0.7 * exp(-(t - 0.03) * 16) }
+            o[i] = bq.L(nz) * e
+        default: o[i] = bq.L(nz) * exp(-t * 48)
+        }
+    }
+    let pk = o.map { abs($0) }.max() ?? 1
+    return o.map { $0 * 0.9 / pk }
+}
+
+enum FX: Int, CaseIterable {
+    case r1, r2, r4, r8, r16, hpfecho, lpfecho, crushecho, riser, noise, trem, pitch, delay, spiral, dub, reverb, shimmer
+    var name: String {
+        ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "White Noise", "Noise",
+         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer"][rawValue]
+    }
+    var rollBeats: Double? { [4, 2, 1, 0.5, 0.25][safe: rawValue] }
+    static let slotChoices: [FX] = [.hpfecho, .lpfecho, .crushecho, .riser, .noise, .trem, .pitch, .r16, .delay, .spiral, .dub, .reverb, .shimmer]
+}
+extension Array { subscript(safe i: Int) -> Element? { i >= 0 && i < count ? self[i] : nil } }
+
+struct Event {
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec }
+    var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
+}
+
+final class Engine {
+    let sr: Float
+    // tempo grid
+    var n: Double = 0, bpm: Double = 120, gridT0: Double = 0, gridBeat: Double = 0, offset: Double = 0
+    var tapMode = false, mult: Double = 1, clockBpm: Double = 0
+    var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
+    var vol: Float = 1
+    // sounds
+    let drums: [[Float]]; var drum = 1
+    struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false }
+    var voices = [Voice](repeating: Voice(), count: 8), nextVoice = 0
+    var held = [Bool](repeating: false, count: FX.allCases.count)
+    var rollStack = [Int](repeating: -1, count: 8), rollDepth = 0
+    var rollDiv: Double = 0, rollNext: Double = 0, rolling = false
+    var pitchRise: Float = 0
+    // effects
+    let hpf: Echo, lpf: Echo, crush: Echo, delay: Echo, spiral: Echo, dub: Echo
+    let rev: FDN, shim: FDN, oct: OctaveUp
+    var shimFb: Float = 0, djf = Biquad(), djOn = false, riserHp = Biquad(), noiseHp = Biquad(), riseNz = Biquad()
+    var noiseEnv: Float = 0, tremEnv: Float = 0, riser: Float = 0, riserOn = false, spiralT: Float = 0
+    let kLow: Float
+    // tempo detection feed: onset strength per hop, read by Tempo on another thread
+    let hop = 256, ow: Int, fr: Double
+    let ons: UnsafeMutablePointer<Float>
+    var fc = 0, hc = 0, eLo: Float = 0, eAll: Float = 0, lp1: Float = 0, lp2: Float = 0, pLo: Float = 0, pAll: Float = 0
+    // stats for the UI (written here, read by the UI: a torn read only shows a stale number)
+    var statBeat: Double = 0, pkIn: Float = 0, pkOut: Float = 0, locked = false
+    // recording: audio thread writes, recorder thread reads
+    let recCap: Int; let recL: UnsafeMutablePointer<Float>; let recR: UnsafeMutablePointer<Float>
+    var recW = 0, recOn = false
+    // control events from the UI and MIDI threads
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private var pending = [Event](repeating: Event(), count: 256), pendingCount = 0
+    private var local = [Event](repeating: Event(), count: 256)
+
+    init(sampleRate: Double) {
+        sr = Float(sampleRate)
+        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) }
+        hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
+        delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
+        rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr)
+        noiseHp.set(.hp, 2500, 0.7, sr)
+        kLow = 1 - exp(-TAU * 120 / sr)
+        fr = sampleRate / 256; ow = Int((6 * fr).rounded())
+        ons = .allocate(capacity: ow); ons.initialize(repeating: 0, count: ow)
+        recCap = Int(sampleRate) * 20
+        recL = .allocate(capacity: recCap); recR = .allocate(capacity: recCap)
+        recL.initialize(repeating: 0, count: recCap); recR.initialize(repeating: 0, count: recCap)
+        lock = .allocate(capacity: 1); lock.initialize(to: os_unfair_lock())
+    }
+
+    // any thread
+    func post(_ e: Event) {
+        os_unfair_lock_lock(lock)
+        if pendingCount < pending.count { pending[pendingCount] = e; pendingCount += 1 }
+        os_unfair_lock_unlock(lock)
+    }
+
+    var spb: Double { Double(sr) * 60 / bpm }
+    @inline(__always) func beatAt(_ s: Double) -> Double { gridBeat + (s - offset - gridT0) / spb }
+    // move the grid anchor to sample t without renumbering beats
+    func anchor(_ t: Double, _ newBpm: Double, keep: Double) {
+        let kf = beatAt(t + offset), idx = kf.rounded(), e = kf - idx
+        bpm = newBpm; gridBeat = idx; gridT0 = t - (abs(e) < 0.2 ? keep * e * spb : 0)
+    }
+
+    private func handle(_ e: Event) {
+        switch e.kind {
+        case .padOn: press(e.id)
+        case .padOff: release(e.id)
+        case .knob: k[e.id] = Float(e.a)
+        case .vol: vol = Float(e.a)
+        case .offset: offset = e.a * Double(sr) / 1000
+        case .drum: drum = e.id
+        case .auto: tapMode = false; taps = 0; mult = 1
+        case .scale: mult *= e.a; let bp = beatAt(n); bpm = clampd(bpm * e.a, 60, 200); gridBeat = bp; gridT0 = n - offset
+        case .clock: clockBpm = e.a
+        case .grid: if !tapMode { anchor(e.a, e.b, keep: 0.4) }
+        case .tap: tap(lat: e.a)
+        case .rec: recOn = e.a > 0
+        case .none: break
+        }
+    }
+    private var tapTimes = [Double](repeating: 0, count: 8), taps = 0
+    private func tap(lat: Double) {
+        let t = n - lat * Double(sr)
+        if taps > 0 && t - tapTimes[min(taps, 8) - 1] > Double(sr) * 2 { taps = 0 }
+        if taps == 8 { for i in 0..<7 { tapTimes[i] = tapTimes[i + 1] }; taps = 7 }
+        tapTimes[taps] = t; taps += 1; tapMode = true
+        let nb = taps >= 2 ? clampd(Double(sr) * 60 * Double(taps - 1) / (tapTimes[taps - 1] - tapTimes[0]), 60, 200) : bpm
+        anchor(t - offset, nb, keep: 0)
+    }
+    var onHit: ((Double) -> Void)? // self-test only
+    private func hit() {
+        onHit?(n)
+        let rate = pow(2, ((k[1] - 0.5) * 24 + pitchRise) / 12)
+        voices[nextVoice] = Voice(buf: drum, p: 0, rate: rate, g: k[0], live: true); nextVoice = (nextVoice + 1) % voices.count
+    }
+    private func startRoll(_ d: Double) {
+        // quantize: hit now if we are just past a grid point, else wait for the next one
+        let q = min(d, 1), bp = beatAt(n), lo = (bp / q).rounded(.down) * q
+        if bp - lo < 0.15 * q { hit(); rollNext = lo + d } else { rollNext = lo + q }
+        rollDiv = d; rolling = true
+    }
+    private func press(_ id: Int) {
+        guard let fx = FX(rawValue: id) else { return }
+        held[id] = true
+        if let d = fx.rollBeats {
+            rollStack[min(rollDepth, 7)] = id; rollDepth = min(rollDepth + 1, 8); startRoll(d); return
+        }
+        switch fx {
+        case .hpfecho: hpf.on = true
+        case .lpfecho: lpf.on = true
+        case .crushecho: crush.on = true
+        case .delay: delay.on = true
+        case .spiral: spiral.on = true; spiralT = 0
+        case .dub: dub.on = true
+        case .reverb: rev.on = true
+        case .shimmer: shim.on = true
+        case .riser: riserOn = true; riser = 0
+        default: break
+        }
+    }
+    private func release(_ id: Int) {
+        guard let fx = FX(rawValue: id) else { return }
+        held[id] = false
+        if fx.rollBeats != nil {
+            var j = 0
+            for i in 0..<rollDepth where rollStack[i] != id { rollStack[j] = rollStack[i]; j += 1 }
+            rollDepth = j
+            if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { startRoll(d) } else { rolling = false }
+            return
+        }
+        switch fx {
+        case .hpfecho: hpf.on = false
+        case .lpfecho: lpf.on = false
+        case .crushecho: crush.on = false
+        case .delay: delay.on = false
+        case .spiral: spiral.on = false
+        case .dub: dub.on = false
+        case .reverb: rev.on = false
+        case .shimmer: shim.on = false
+        case .riser: riserOn = false
+        case .pitch: pitchRise = 0
+        default: break
+        }
+    }
+
+    // audio thread. inL/inR may be nil (silence). thru=false: input is only used for tempo.
+    func process(inL: UnsafePointer<Float>?, inR: UnsafePointer<Float>?, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>, frames: Int) {
+        if os_unfair_lock_trylock(lock) {
+            let c = pendingCount
+            for i in 0..<c { local[i] = pending[i] }
+            pendingCount = 0
+            os_unfair_lock_unlock(lock)
+            for i in 0..<c { handle(local[i]) }
+        }
+        let spb = self.spb
+        let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.72
+        let wet = k[4] * 1.2, size = 0.5 + k[5] * 1.5, rt = 0.8 + k[5] * 7
+        rev.config(size, rt); shim.config(size * 1.2, rt * 1.6)
+        let f = k[6]
+        if f < 0.47 { djf.set(.lp, 20 * pow(1000, f / 0.47), 0.9, sr); djOn = true }
+        else if f > 0.53 { djf.set(.hp, 20 * pow(250, (f - 0.53) / 0.47), 0.9, sr); djOn = true }
+        else { djOn = false }
+        let blk = Float(frames), fspb = Float(spb)
+        if riserOn { riser = min(1, riser + blk / (8 * fspb)) }
+        riserHp.set(.hp, 20 * pow(2, riser * 7), 0.7, sr); riseNz.set(.hp, 400 * pow(2, riser * 5), 0.7, sr)
+        if !riserOn { riser = 0 }
+        if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
+        if spiral.on { spiralT = min(1, spiralT + blk / (4 * fspb)) }
+        let dEcho = echoBeats * fspb, dDelay = 0.5 * fspb, dDub = 0.75 * fspb, dSpiral = fspb * max(1 / 16, pow(2, -4 * spiralT))
+        let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue]
+        let nzRate = nz ? 1 / (0.25 * fspb) : 1 / fspb
+        let lfoStep = TAU / sr * 0.3
+
+        for i in 0..<frames {
+            var l = inL?[i] ?? 0, r = inR?[i] ?? 0
+            if abs(l) > pkIn { pkIn = abs(l) }
+            // tempo detection feed
+            let m = (l + r) * 0.5
+            lp1 += kLow * (m - lp1); lp2 += kLow * (lp1 - lp2)
+            eLo += lp2 * lp2; eAll += m * m; hc += 1
+            if hc == hop {
+                let lo = log(1 + 1000 * eLo / Float(hop)), all = log(1 + 1000 * eAll / Float(hop))
+                ons[fc % ow] = max(0, lo - pLo) + 0.5 * max(0, all - pAll)
+                pLo = lo; pAll = all; eLo = 0; eAll = 0; hc = 0; fc += 1
+            }
+            // dry path: DJ filter, riser HPF, tremolo
+            if djOn { l = djf.L(l); r = djf.R(r) }
+            if riser > 0 { l = riserHp.L(l); r = riserHp.R(r) }
+            let bp = beatAt(n)
+            tremEnv += ((trem ? 1 : 0) - tremEnv) * 0.002
+            if tremEnv > 1e-4 { let g = 1 - tremEnv * (0.5 - 0.5 * tanh(sin(TAU * Float((bp * 4).truncatingRemainder(dividingBy: 1))) * 6)); l *= g; r *= g }
+            var yl = l, yr = r
+            hpf.step(l, r, dEcho, fb); lpf.step(l, r, dEcho, fb); crush.step(l, r, dEcho, fb)
+            yl += hpf.ol + lpf.ol + crush.ol; yr += hpf.or + lpf.or + crush.or
+            delay.step(l, r, dDelay, 0.5); spiral.step(l, r, dSpiral, 0.82)
+            dub.step(l, r, dDub * (1 + 0.002 * sin(lfoStep * Float(n.truncatingRemainder(dividingBy: Double(sr) / 0.3)))), 0.72)
+            rev.step(l, r, 0)
+            let sh = oct.step(shimFb) * 0.45; shim.step(l, r, sh); shimFb = (shim.ol + shim.or) * 0.5
+            yl += (delay.ol + spiral.ol + dub.ol + rev.ol + shim.ol) * wet
+            yr += (delay.or + spiral.or + dub.or + rev.or + shim.or) * wet
+            // drum rolls
+            if rolling && bp >= rollNext {
+                hit(); rollNext += rollDiv
+                if rollNext < bp { rollNext = (bp / rollDiv).rounded(.up) * rollDiv }
+            }
+            for v in 0..<voices.count where voices[v].live {
+                let b = drums[voices[v].buf], p = Int(voices[v].p)
+                if p + 1 >= b.count { voices[v].live = false; continue }
+                let s = (b[p] + (b[p + 1] - b[p]) * (voices[v].p - Float(p))) * voices[v].g
+                yl += s; yr += s; voices[v].p += voices[v].rate
+            }
+            // noise + riser
+            noiseEnv += ((nz ? 1 : 0) - noiseEnv) * nzRate
+            if noiseEnv > 1e-4 { let a = noiseEnv * nzLvl; yl += noiseHp.L(Float.random(in: -1...1)) * a; yr += noiseHp.R(Float.random(in: -1...1)) * a }
+            if riser > 0 { let a = riser * riser * nzLvl * 1.2; yl += riseNz.L(Float.random(in: -1...1)) * a; yr += riseNz.R(Float.random(in: -1...1)) * a }
+            // volume and a soft limit above 0.8
+            yl *= vol; yr *= vol
+            let sl = abs(yl), sr2 = abs(yr)
+            if sl > 0.8 { yl = (yl < 0 ? -1 : 1) * (0.8 + 0.2 * tanh((sl - 0.8) / 0.2)) }
+            if sr2 > 0.8 { yr = (yr < 0 ? -1 : 1) * (0.8 + 0.2 * tanh((sr2 - 0.8) / 0.2)) }
+            if !yl.isFinite || !yr.isFinite { yl = 0; yr = 0 }
+            outL[i] = yl; outR[i] = yr
+            if abs(yl) > pkOut { pkOut = abs(yl) }
+            if recOn { recL[recW] = yl; recR[recW] = yr; recW = recW + 1 == recCap ? 0 : recW + 1 }
+            n += 1
+        }
+        statBeat = beatAt(n)
+    }
+}
