@@ -176,16 +176,23 @@ enum FX: Int, CaseIterable {
     case r1, r2, r4, r8, r16, hpfecho, lpfecho, crushecho, riser, noise, trem, pitch, delay, spiral, dub, reverb, shimmer
     case horn, siren, laser, rewind, brake // new ones go at the end so saved layouts keep working
     case r32
+    case stut2, stut4, stut8, stut16, buildup, echoout, own1, own2, own3, own4
     var name: String {
         ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "White Noise", "Noise",
-         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake", "Roll 1/32"][rawValue]
+         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake", "Roll 1/32",
+         "Stutter 1/2", "Stutter 1/4", "Stutter 1/8", "Stutter 1/16", "Build-Up", "Echo Out", "My Sound 1", "My Sound 2", "My Sound 3", "My Sound 4"][rawValue]
     }
     var rollBeats: Double? {
         switch self { case .r1: return 4; case .r2: return 2; case .r4: return 1; case .r8: return 0.5; case .r16: return 0.25; case .r32: return 0.125; default: return nil }
     }
     static let rollChoices: [FX] = [.r1, .r2, .r4, .r8, .r16, .r32]
+    var stutterBeats: Double? { switch self { case .stut2: return 0.5; case .stut4: return 0.25; case .stut8: return 0.125; case .stut16: return 0.0625; default: return nil } }
+    var ownSlot: Int? { switch self { case .own1: return 0; case .own2: return 1; case .own3: return 2; case .own4: return 3; default: return nil } }
+    static let own: [FX] = [.own1, .own2, .own3, .own4]
     // the effect-pad menu, in groups (rolls have their own row)
     static let groups: [(String, [FX])] = [
+        ("Big moments", [.buildup, .echoout]),
+        ("Stutter (loops the song)", [.stut2, .stut4, .stut8, .stut16]),
         ("Echo and space", [.hpfecho, .lpfecho, .crushecho, .delay, .dub, .spiral, .reverb, .shimmer]),
         ("Build and texture", [.riser, .noise, .trem, .pitch]),
         ("DJ sounds", [.horn, .siren, .laser]),
@@ -221,6 +228,13 @@ extension FX {
         case .laser: return "A laser zap per hit."
         case .rewind: return "Spins the track backwards like a DJ rewind. Let go and it jumps back."
         case .brake: return "Slows the track to a stop like pressing stop on a turntable. Let go to restart."
+        case .stut2: return "Hold: repeats the last half-beat of the song over and over. Let go to carry on."
+        case .stut4: return "Hold: repeats a quarter-beat slice of the song, a fast stutter."
+        case .stut8: return "Hold: repeats a tiny slice of the song, a machine-gun stutter."
+        case .stut16: return "Hold: repeats a very tiny slice, it turns into a buzz."
+        case .buildup: return "Hold for a full build-up: rolls speed up, the bass thins out, noise rises. Let go on the drop."
+        case .echoout: return "Hold: the song echoes out to silence. Switch or stop the track in rekordbox, then let go to bring the music back."
+        case .own1, .own2, .own3, .own4: return "Plays your own sound once per hit. Load one with the ⌄ menu."
         }
     }
     var icon: String {
@@ -239,6 +253,10 @@ extension FX {
         case .laser: return "bolt.fill"
         case .rewind: return "backward.fill"
         case .brake: return "stop.circle.fill"
+        case .stut2, .stut4, .stut8, .stut16: return "repeat.1"
+        case .buildup: return "chart.line.uptrend.xyaxis"
+        case .echoout: return "speaker.wave.2.circle"
+        case .own1, .own2, .own3, .own4: return "star.fill"
         }
     }
 }
@@ -257,7 +275,7 @@ final class Engine {
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
-    let drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser
+    var drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser, 6-9 your own sounds
     struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false }
     var voices = [Voice](repeating: Voice(), count: 8), nextVoice = 0
     var held = [Bool](repeating: false, count: FX.allCases.count)
@@ -271,6 +289,9 @@ final class Engine {
     // track tricks: the track is read back from this tape at a changing speed
     let tape: DelayLine; var tapeD: Float = 0, tapeRate: Float = 1, tapeGain: Float = 1, brakeOn = false, rewindOn = false
     var sirenEnv: Float = 0, sirenPh: Float = 0
+    var stutOn = false, stutStart: Double = 0, stutLen: Double = 1
+    var buildOn = false, buildStart: Double = 0
+    var eoOn = false, eoT: Float = 0, dryG: Float = 1; let outEcho: Echo
     var noiseEnv: Float = 0, tremEnv: Float = 0, riser: Float = 0, riserOn = false, spiralT: Float = 0
     let kLow: Float
     // tempo detection feed: onset strength per hop, read by Tempo on another thread
@@ -286,11 +307,14 @@ final class Engine {
     private let lock: UnsafeMutablePointer<os_unfair_lock>
     private var pending = [Event](repeating: Event(), count: 256), pendingCount = 0
     private var local = [Event](repeating: Event(), count: 256)
+    private var pendingOwn = [[Float]?](repeating: nil, count: 4)
+    // any thread: load your own sound into slot 0-3
+    func setOwn(_ k: Int, _ buf: [Float]) { os_unfair_lock_lock(lock); pendingOwn[k] = buf; os_unfair_lock_unlock(lock) }
 
     init(sampleRate: Double) {
         sr = Float(sampleRate)
-        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))]
-        tape = DelayLine(Int(8 * sampleRate))
+        drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))] + Array(repeating: [Float](repeating: 0, count: 2), count: 4)
+        tape = DelayLine(Int(8 * sampleRate)); outEcho = Echo(.lpf, sr: Float(sampleRate))
         hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
         delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
         rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr)
@@ -388,6 +412,13 @@ final class Engine {
         case .laser: oneShot(5, 0.4 + k[4] * 0.6)
         case .brake: brakeOn = true; rewindOn = false; tapeRate = 1; tapeGain = 1
         case .rewind: rewindOn = true; brakeOn = false; tapeRate = 1; tapeGain = 1
+        case .stut2, .stut4, .stut8, .stut16:
+            let lb = fx.stutterBeats!, len = lb * spb, bp = beatAt(n)
+            let gridStart = gridT0 + offset + ((bp / lb).rounded(.down) * lb - gridBeat) * spb // the slice that just started
+            stutLen = len; stutStart = snap && gridStart <= n && n - gridStart < len ? gridStart : n; stutOn = true
+        case .buildup: buildOn = true; buildStart = beatAt(n); riserOn = true; riser = 0; startRoll(1)
+        case .echoout: eoOn = true; eoT = 0; outEcho.on = true
+        case .own1, .own2, .own3, .own4: oneShot(6 + fx.ownSlot!, 0.5 + k[4] * 0.5)
         default: break
         }
     }
@@ -414,6 +445,9 @@ final class Engine {
         case .pitch: pitchRise = 0
         case .brake: brakeOn = false
         case .rewind: rewindOn = false
+        case .stut2, .stut4, .stut8, .stut16: stutOn = false
+        case .buildup: buildOn = false; riserOn = false; pitchRise = 0; if rollDepth == 0 { rolling = false }
+        case .echoout: eoOn = false; outEcho.on = false
         default: break
         }
     }
@@ -424,6 +458,7 @@ final class Engine {
             let c = pendingCount
             for i in 0..<c { local[i] = pending[i] }
             pendingCount = 0
+            for k in 0..<4 where pendingOwn[k] != nil { drums[6 + k] = pendingOwn[k]!; pendingOwn[k] = nil } // ponytail: the old buffer is freed on the audio thread, once per load
             os_unfair_lock_unlock(lock)
             for i in 0..<c { handle(local[i]) }
         }
@@ -439,6 +474,12 @@ final class Engine {
         if riserOn { riser = min(1, riser + blk / (8 * fspb)) }
         riserHp.set(.hp, 20 * pow(2, riser * 7), 0.7, sr); riseNz.set(.hp, 400 * pow(2, riser * 5), 0.7, sr)
         if !riserOn { riser = 0 }
+        if buildOn {
+            let t = beatAt(n) - buildStart
+            rollDiv = t < 2 ? 1 : t < 4 ? 0.5 : t < 6 ? 0.25 : 0.125
+            pitchRise = Float(min(12, t * 1.5))
+        }
+        if eoOn { eoT += blk; if eoT > fspb { outEcho.on = false } } // catch one beat, then let it ring
         if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
         if spiral.on { spiralT = min(1, spiralT + blk / (4 * fspb)) }
         let dEcho = echoBeats * fspb, dDelay = 0.5 * fspb, dDub = 0.75 * fspb, dSpiral = fspb * max(1 / 16, pow(2, -4 * spiralT))
@@ -460,7 +501,11 @@ final class Engine {
             }
             // track tricks: brake slows the track to a stop over one beat, rewind spins it backwards
             tape.push(l, r)
-            if brakeOn || rewindOn || tapeD > 0 {
+            if stutOn {
+                let p = (n - stutStart).truncatingRemainder(dividingBy: stutLen), d = Float(n - (stutStart + p))
+                if d >= 1 { tape.tap(d); l = tape.ol; r = tape.or }
+                let edge = Float(min(p, stutLen - p)); if edge < 64 { l *= edge / 64; r *= edge / 64 } // no clicks at the loop seam
+            } else if brakeOn || rewindOn || tapeD > 0 {
                 if brakeOn { tapeRate = max(0, tapeRate - 1 / fspb) }
                 else if rewindOn { tapeRate = max(-4, tapeRate - 5 / (0.75 * fspb)) }
                 else { tapeD = 0; tapeRate = 1 }
@@ -470,6 +515,10 @@ final class Engine {
                     tape.tap(max(1, tapeD)); l = tape.ol * tapeGain; r = tape.or * tapeGain
                 }
             }
+            // echo out: catch the last beat in an echo, fade the song out under it
+            outEcho.step(l, r, Float(0.75 * spb), 0.72)
+            dryG += ((eoOn ? 0 : 1) - dryG) * (eoOn ? 4 / fspb : 0.002)
+            if dryG < 0.999 { l *= dryG; r *= dryG }
             // dry path: DJ filter, riser HPF, tremolo
             if djOn { l = djf.L(l); r = djf.R(r) }
             if riser > 0 { l = riserHp.L(l); r = riserHp.R(r) }
@@ -478,7 +527,7 @@ final class Engine {
             if tremEnv > 1e-4 { let g = 1 - tremEnv * (0.5 - 0.5 * tanh(sin(TAU * Float((bp * 4).truncatingRemainder(dividingBy: 1))) * 6)); l *= g; r *= g }
             var yl = l, yr = r
             hpf.step(l, r, dEcho, fb); lpf.step(l, r, dEcho, fb); crush.step(l, r, dEcho, fb)
-            yl += hpf.ol + lpf.ol + crush.ol; yr += hpf.or + lpf.or + crush.or
+            yl += hpf.ol + lpf.ol + crush.ol + outEcho.ol; yr += hpf.or + lpf.or + crush.or + outEcho.or
             delay.step(l, r, dDelay, 0.5); spiral.step(l, r, dSpiral, 0.82)
             dub.step(l, r, dDub * (1 + 0.002 * sin(lfoStep * Float(n.truncatingRemainder(dividingBy: Double(sr) / 0.3)))), 0.72)
             rev.step(l, r, 0)
