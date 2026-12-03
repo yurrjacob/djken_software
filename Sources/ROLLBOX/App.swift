@@ -716,16 +716,20 @@ struct DrumCard: View {
                 ForEach(0..<4, id: \.self) { s in
                     let sel = m.sound == s
                     Button { m.pickSound(s) } label: {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
                             Image(systemName: icons[s]).font(.system(size: 18))
                             Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold))
+                            Text(m.keyLabel(300 + s)).font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(RoundedRectangle(cornerRadius: 4).stroke(sel ? Color.white.opacity(0.6) : LINE))
+                                .opacity(m.keyLabel(300 + s) == "Not set" ? 0 : 0.8)
                         }
                         .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
-                        .frame(maxWidth: .infinity).frame(height: 72)
+                        .frame(maxWidth: .infinity).frame(height: 86)
                         .background(RoundedRectangle(cornerRadius: 14).fill(sel ? m.accent : CARD2))
                         .overlay(RoundedRectangle(cornerRadius: 14).stroke(sel ? m.accent : LINE))
                     }.buttonStyle(.plain)
-                    .explains("Roll pads will play the \(SOUND_NAMES[s].lowercased()).", m)
+                    .explains("Roll pads will play the \(SOUND_NAMES[s].lowercased()). Shortcut: the \(m.keyLabel(300 + s)) key.", m)
                 }
             }
         }
