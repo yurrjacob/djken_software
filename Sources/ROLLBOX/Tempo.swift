@@ -60,7 +60,7 @@ final class Tempo {
         }
         hist.append(refined); if hist.count > 5 { hist.removeFirst() }
         let med = hist.sorted()[hist.count / 2], recent = hist.suffix(4)
-        e.locked = recent.count >= 4 && recent.max()! - recent.min()! < 0.3
+        e.locked = e.clockBpm > 0 || (recent.count >= 4 && recent.max()! - recent.min()! < 0.3)
         guard !e.tapMode, e.locked || hist.count >= 3 || e.clockBpm > 0 else { return }
         let bpm = clampd(e.clockBpm > 0 ? e.clockBpm : (med * e.mult * 100).rounded() / 100, 60, 200)
         let t0 = (Double(fc - N) + lastFrame) * Double(e.hop) + Double(e.hop) * 0.5 - Double(e.sr) * 0.0026

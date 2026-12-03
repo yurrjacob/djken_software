@@ -305,10 +305,10 @@ final class Model: ObservableObject {
     func toggleDemo() {
         defer { pushLink() }
         if demoOn {
-            demo.stop(); demoOn = false; engine = nil; pollAudio()
+            demo.stop(); demoOn = false; engine = nil; pollAudio(); pushDemoTempo()
         } else {
             io.stop(); if idleOn { demo.stop(); idleOn = false }
-            do { attach(try practiceLoop.map { try demo.start(loop: $0) } ?? demo.start(demoStyle)); demo.rate = demoBpm / demoBase; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
+            do { attach(try practiceLoop.map { try demo.start(loop: $0) } ?? demo.start(demoStyle)); demo.rate = demoBpm / demoBase; demoOn = true; pushDemoTempo(); audioOK = true; audioText = "Test beat on your Mac's speakers" }
             catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
     }
@@ -320,17 +320,27 @@ final class Model: ObservableObject {
     // practise over one of your own songs instead of the built-in beats
     func pickPractice() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.audio]; panel.message = "Pick a song to practise with (the first 10 minutes are used)."
-        guard panel.runModal() == .OK, let url = panel.url, let x = Model.decode(url, sr: demo.outputRate, seconds: 600) else { return }
-        practiceLoop = x; practiceName = url.deletingPathExtension().lastPathComponent
-        practiceBpm = detectBPM(x, sr: demo.outputRate) ?? 120; demoBpm = practiceBpm; demo.rate = 1 // plays at its own tempo; − and + change it from there
-        if demoOn { demo.stop(); demoOn = false }; toggleDemo()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let sr = demo.outputRate, name = url.deletingPathExtension().lastPathComponent
+        practiceName = "Loading…"
+        DispatchQueue.global(qos: .userInitiated).async { // decode and find the BPM off the main thread, so the app doesn't freeze
+            let x = Model.decode(url, sr: sr, seconds: 600), bpm = x.flatMap { detectBPM($0, sr: sr) } ?? 120
+            DispatchQueue.main.async { [self] in
+                guard let x else { practiceName = nil; hint = "Couldn't open that song."; return }
+                practiceLoop = x; practiceName = name
+                practiceBpm = bpm; demoBpm = bpm; demo.rate = 1 // plays at its own tempo; − and + change it from there
+                if demoOn { demo.stop(); demoOn = false }; toggleDemo()
+            }
+        }
     }
     var beatLabel: String { // song names are cut short so they don't stretch the bar
         guard let n = practiceName else { return demoStyle.rawValue }
         return n.count > 11 ? n.prefix(10).trimmingCharacters(in: .whitespaces) + "…" : n
     }
     func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
-    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoBase }
+    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoBase; pushDemoTempo() }
+    // the test beat's tempo is known exactly, so hand it over instead of making ROLLBOX listen for it (instant, no wobble)
+    func pushDemoTempo() { if !linked { send(Event(kind: .clock, a: demoOn ? demoBpm : 0)) } }
     private var demoBase: Double { practiceLoop == nil ? demoStyle.bpm : practiceBpm } // the speed it was made at: rate 1 = untouched
     func setBpm(_ b: Double) {
         if linked { link.setTempo(min(200, max(60, b))); return } // with Link, typing a BPM sets everyone's tempo
