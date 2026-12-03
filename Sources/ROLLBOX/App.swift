@@ -308,7 +308,7 @@ final class Model: ObservableObject {
             demo.stop(); demoOn = false; engine = nil; pollAudio()
         } else {
             io.stop(); if idleOn { demo.stop(); idleOn = false }
-            do { attach(try practiceLoop.map { try demo.start(loop: $0) } ?? demo.start(demoStyle)); demo.rate = demoBpm / demoStyle.bpm; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
+            do { attach(try practiceLoop.map { try demo.start(loop: $0) } ?? demo.start(demoStyle)); demo.rate = demoBpm / demoBase; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
             catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
     }
@@ -330,7 +330,8 @@ final class Model: ObservableObject {
         return n.count > 11 ? n.prefix(10).trimmingCharacters(in: .whitespaces) + "…" : n
     }
     func nudgeDemo(_ d: Double) { setDemoBpm(demoBpm + d) }
-    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / (practiceLoop == nil ? demoStyle.bpm : practiceBpm) }
+    func setDemoBpm(_ b: Double) { demoBpm = min(180, max(70, (b * 10).rounded() / 10)); demo.rate = demoBpm / demoBase }
+    private var demoBase: Double { practiceLoop == nil ? demoStyle.bpm : practiceBpm } // the speed it was made at: rate 1 = untouched
     func setBpm(_ b: Double) {
         if linked { link.setTempo(min(200, max(60, b))); return } // with Link, typing a BPM sets everyone's tempo
         send(Event(kind: .setBpm, a: b)); bpmText = String(format: "%.1f", min(200, max(60, b))) }
