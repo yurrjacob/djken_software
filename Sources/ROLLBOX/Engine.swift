@@ -262,7 +262,7 @@ extension FX {
 }
 
 struct Event {
-    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm }
+    enum Kind: UInt8 { case none, padOn, padOff, knob, vol, offset, tap, auto, scale, clock, grid, drum, rec, snap, setBpm, oneRoll }
     var kind: Kind = .none; var id = 0; var a: Double = 0; var b: Double = 0
 }
 
@@ -272,11 +272,12 @@ final class Engine {
     var n: Double = 0, bpm: Double = 120, gridT0: Double = 0, gridBeat: Double = 0, offset: Double = 0
     var tapMode = false, mult: Double = 1, clockBpm: Double = 0
     var snap = true // rolls wait for the next beat before they start
+    var oneRoll = true // a new roll pad takes over the running roll in step, instead of starting over
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
     var drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser, 6-9 your own sounds
-    struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false }
+    struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false; var fading = false }
     var voices = [Voice](repeating: Voice(), count: 8), nextVoice = 0
     var held = [Bool](repeating: false, count: FX.allCases.count)
     var rollStack = [Int](repeating: -1, count: 8), rollDepth = 0
@@ -358,6 +359,7 @@ final class Engine {
         case .tap: tap(lat: e.a)
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
+        case .oneRoll: oneRoll = e.a > 0
         case .setBpm: let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
         case .none: break
         }
@@ -393,11 +395,19 @@ final class Engine {
         }
         rollDiv = d; rolling = true
     }
+    // change speed mid-roll: keep the grid, cut the old hits' tails so nothing stacks up
+    private func switchRoll(_ d: Double) {
+        let bp = beatAt(n)
+        rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
+        for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true }
+    }
     private func press(_ id: Int) {
         guard let fx = FX(rawValue: id) else { return }
         held[id] = true
         if let d = fx.rollBeats {
-            rollStack[min(rollDepth, 7)] = id; rollDepth = min(rollDepth + 1, 8); startRoll(d); return
+            rollStack[min(rollDepth, 7)] = id; rollDepth = min(rollDepth + 1, 8)
+            if oneRoll && rolling { switchRoll(d) } else { startRoll(d) }
+            return
         }
         switch fx {
         case .hpfecho: hpf.on = true
@@ -430,7 +440,7 @@ final class Engine {
             var j = 0
             for i in 0..<rollDepth where rollStack[i] != id { rollStack[j] = rollStack[i]; j += 1 }
             rollDepth = j
-            if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { startRoll(d) } else { rolling = false }
+            if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { oneRoll && rolling ? switchRoll(d) : startRoll(d) } else { rolling = false }
             return
         }
         switch fx {
@@ -545,6 +555,7 @@ final class Engine {
                 if p + 1 >= b.count { voices[v].live = false; continue }
                 let s = (b[p] + (b[p + 1] - b[p]) * (voices[v].p - Float(p))) * voices[v].g
                 yl += s; yr += s; voices[v].p += voices[v].rate
+                if voices[v].fading { voices[v].g *= 0.997; if voices[v].g < 1e-4 { voices[v].live = false } }
             }
             // siren: rises and falls over two beats while held
             sirenEnv += ((siren ? 1 : 0) - sirenEnv) * 0.003

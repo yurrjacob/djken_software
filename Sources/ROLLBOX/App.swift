@@ -128,6 +128,7 @@ final class Model: ObservableObject {
     @Published var accentHex: String { didSet { UserDefaults.standard.set(accentHex, forKey: "accent") } }
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); send(Event(kind: .vol, a: volume)) } }
     @Published var snap: Bool { didSet { UserDefaults.standard.set(snap, forKey: "snap"); send(Event(kind: .snap, a: snap ? 1 : 0)) } }
+    @Published var oneRoll: Bool { didSet { UserDefaults.standard.set(oneRoll, forKey: "oneRoll"); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)) } }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
 
     let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater()
@@ -156,6 +157,7 @@ final class Model: ObservableObject {
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
         snap = d.object(forKey: "snap") as? Bool ?? true
+        oneRoll = d.object(forKey: "oneRoll") as? Bool ?? true
         let op = (d.array(forKey: "own") as? [String]) ?? []; ownPaths = op.count == 4 ? op : ["", "", "", ""]
         io.onEngine = { [weak self] e in DispatchQueue.main.async { self?.attach(e) } }
         midi.onNote = { [weak self] dev, ch, n, on in DispatchQueue.main.async { self?.midiNote(dev, ch, n, on) } }
@@ -180,7 +182,7 @@ final class Model: ObservableObject {
         let a = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         a.schedule(deadline: .now() + 1, repeating: 1); a.setEventHandler { t.analyze() }; a.resume(); analysis = a
         for i in 0..<8 { sendKnob(i) }
-        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0))
+        send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing)); send(Event(kind: .snap, a: snap ? 1 : 0)); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0))
         bpmText = "···"; lastSound = Date()
         for k in 0..<4 where !ownPaths[k].isEmpty { if let b = Model.decode(URL(fileURLWithPath: ownPaths[k]), sr: Double(e.sr)) { e.setOwn(k, b) } }
     }
@@ -784,6 +786,10 @@ struct PadsCard: View {
                         .toggleStyle(.switch).controlSize(.small)
                         .explains("Snap to beat ON: a roll waits for the next beat before it starts, so it is always in time. OFF: it starts the instant you hit the pad.", m)
                     HelpDot("Snap to beat ON: when you hit a roll pad, the roll waits for the next beat, so it always starts in time (like the RMX-1000). OFF: it starts the moment you hit the pad.")
+                    Toggle(isOn: $m.oneRoll) { Text("One roll at a time").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
+                        .toggleStyle(.switch).controlSize(.small).padding(.leading, 10)
+                        .explains("One roll at a time ON: hitting another roll pad while one is playing switches speed smoothly, in time, with no doubled-up hits. Let go and it goes back to the pad you are still holding.", m)
+                    HelpDot("ON: pressing a second roll pad takes over from the first one right where it is, in time, with no overlapping drum hits. Let go of it and the first roll carries on. OFF: each pad press starts its roll fresh.")
                 }.padding(.top, 10)
                 HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
             }

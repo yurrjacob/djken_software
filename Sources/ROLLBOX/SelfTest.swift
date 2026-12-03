@@ -51,6 +51,11 @@ enum SelfTest {
         expect(!d.nan && d.peak <= 1, "brake and rewind stay clean (peak \(d.peak))")
         let (e, _) = render(10, 124, 124, changeAt: 99, events: [(4, Event(kind: .padOn, id: FX.echoout.rawValue)), (7, Event(kind: .padOff, id: FX.echoout.rawValue))])
         expect(!e.nan && e.peak <= 1, "echo out stays clean (peak \(e.peak))")
+        let r8 = FX.r8.rawValue
+        let (f, kf) = render(20, 124, 124, changeAt: 99, events: [(12.0, Event(kind: .padOn, id: r4)), (13.5, Event(kind: .padOn, id: r8)), (15, Event(kind: .padOff, id: r8)), (16, Event(kind: .padOff, id: r4))])
+        let beat = 60.0 / 124, offs = f.hits.map { h -> Double in let k = kf.min { abs($0 - h) < abs($1 - h) }!; return abs(h - k).truncatingRemainder(dividingBy: beat / 2) }
+        let gaps = zip(f.hits.dropFirst(), f.hits).map { $0 - $1 }
+        expect(offs.allSatisfy { $0 < 0.01 || beat / 2 - $0 < 0.01 } && gaps.allSatisfy { $0 > beat / 2 - 0.01 }, "switching 1/4 to 1/8 stays on the grid with no doubled hits")
         return ok
     }
 }
