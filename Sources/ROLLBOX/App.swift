@@ -1009,11 +1009,28 @@ struct SimplePadsCard: View {
         }
     }
 }
+// Simple / LPD8 switch, styled like the rest of the app: the chosen side lights up in your color
 struct ModePicker: View {
     @EnvironmentObject var m: Model
+    @Namespace private var ns
     var body: some View {
-        Picker("", selection: Binding(get: { m.mode }, set: { m.setMode($0) })) { ForEach(PlayMode.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+        let txt = Color(hex: m.accentHex).isLight ? Color.black : Color.white
+        HStack(spacing: 4) {
+            ForEach(PlayMode.allCases, id: \.self) { md in
+                let on = m.mode == md
+                Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { m.setMode(md) } } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: md == .simple ? "square.grid.2x2" : "rectangle.split.3x1").font(.system(size: 12, weight: .semibold))
+                        Text(md.rawValue).font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(on ? txt : DIM)
+                    .padding(.horizontal, 14).frame(height: 30)
+                    .background { if on { Capsule().fill(m.accent).matchedGeometryEffect(id: "mode", in: ns).shadow(color: m.accent.opacity(0.45), radius: 8) } }
+                    .contentShape(Capsule())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(3).background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
     }
 }
 struct QuickBar: View {
