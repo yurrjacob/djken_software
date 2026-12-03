@@ -8,6 +8,10 @@ final class DemoPlayer {
     private var node: AVAudioSourceNode?
     private(set) var engine: Engine?
     private var loop: [Float] = [], pos = 0.0
+    // for the waveform: loudest sample in every 256, where we are, and the loop's sample rate
+    static let peakHop = 256
+    private(set) var peaks: [Float] = [], loopRate = 48000.0
+    var position: Double { pos } // ponytail: read without a lock; a slightly stale value only nudges the drawing
     var rate = 1.0 // playback speed, like a pitch fader (written by the UI, read by the audio thread)
     private let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private let outL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
@@ -21,6 +25,10 @@ final class DemoPlayer {
         let sr = av.outputNode.outputFormat(forBus: 0).sampleRate > 0 ? av.outputNode.outputFormat(forBus: 0).sampleRate : 48000
         let eng = Engine(sampleRate: sr); engine = eng
         loop = pendingLoop ?? style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
+        loopRate = sr
+        let h = DemoPlayer.peakHop
+        peaks = stride(from: 0, to: loop.count, by: h).map { i in var mx: Float = 0; for j in i..<min(i + h, loop.count) { mx = max(mx, abs(loop[j])) }; return mx }
+        if let top = peaks.max(), top > 0 { peaks = peaks.map { $0 / top } }
         let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
         let n = AVAudioSourceNode(format: fmt) { [unowned self] _, ts, count, abl in
             let frames = min(8192, Int(count)), bufs = UnsafeMutableAudioBufferListPointer(abl)

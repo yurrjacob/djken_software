@@ -199,6 +199,8 @@ final class Model: ObservableObject {
     @Published var snap: Bool { didSet { UserDefaults.standard.set(snap, forKey: "snap"); send(Event(kind: .snap, a: snap ? 1 : 0)) } }
     @Published var oneRoll: Bool { didSet { UserDefaults.standard.set(oneRoll, forKey: "oneRoll"); send(Event(kind: .oneRoll, a: oneRoll ? 1 : 0)) } }
     @Published var metro = false { didSet { pushMetro() } }
+    @Published var showWave: Bool = UserDefaults.standard.object(forKey: "showWave") as? Bool ?? true { didSet { UserDefaults.standard.set(showWave, forKey: "showWave") } }
+    var demoBeatSamples: Double? { practiceLoop == nil ? 60 / demoStyle.bpm * demo.loopRate : nil } // beat lines for the built-in beats
     @Published var metroVol: Double { didSet { UserDefaults.standard.set(metroVol, forKey: "metroVol"); pushMetro() } }
     func pushMetro() { send(Event(kind: .metro, a: metro ? 1 : 0, b: metroVol)) }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
@@ -876,6 +878,7 @@ struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         VStack(spacing: m.simple ? 20 : 14) {
+            if m.showWave && m.demoOn { WaveformBar().frame(height: 62) }
             if m.simple {
                 HStack(spacing: 20) { TempoCard().frame(width: 400); DrumCard().frame(width: 380); ConnectionsCard() }.frame(height: 196)
                 HStack(spacing: 20) { SimplePadsCard(); KnobsCard().frame(width: 390) }
@@ -1049,6 +1052,42 @@ struct ModePicker: View {
             }
         }
         .padding(3).background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+    }
+}
+// scrolling waveform of the test beat or practice song, like rekordbox: the line in the middle is now
+struct WaveformBar: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        TimelineView(.animation) { _ in
+            Canvas { c, sz in
+                let d = m.demo, pk = d.peaks, hop = Double(DemoPlayer.peakHop)
+                guard pk.count > 1 else { return }
+                let total = Double(pk.count) * hop, win = 4 * d.loopRate, pos = d.position, w = sz.width, mid = sz.height / 2
+                func wrap(_ x: Double) -> Double { let r = x.truncatingRemainder(dividingBy: total); return r < 0 ? r + total : r }
+                var past = Path(), next = Path()
+                for x in stride(from: 0.0, to: Double(w), by: 2) {
+                    let at = wrap(pos + (x / Double(w) - 0.5) * win), v = CGFloat(pk[min(pk.count - 1, Int(at / hop))]) * (mid - 4)
+                    let r = CGRect(x: x, y: mid - v, width: 1.4, height: max(1, v * 2))
+                    if x < Double(w) / 2 { past.addRect(r) } else { next.addRect(r) }
+                }
+                if let beat = m.demoBeatSamples { // a faint line on every beat, brighter on beat 1
+                    var b = ((pos - win / 2) / beat).rounded(.up)
+                    while b * beat < pos + win / 2 {
+                        let x = ((b * beat - pos) / win + 0.5) * Double(w), bar = Int(b) % 4 == 0
+                        c.fill(Path(CGRect(x: x, y: 0, width: bar ? 1.5 : 1, height: sz.height)), with: .color(.white.opacity(bar ? 0.28 : 0.1)))
+                        b += 1
+                    }
+                }
+                c.fill(past, with: .color(m.accent.opacity(0.45)))
+                c.fill(next, with: .color(m.accent))
+                c.fill(Path(CGRect(x: w / 2 - 1, y: 0, width: 2, height: sz.height)), with: .color(.white))
+            }
+        }
+        .padding(.horizontal, 2)
+        .background(RoundedRectangle(cornerRadius: 16).fill(CARD))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(LINE))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .explains("The test beat's waveform. The white line is now; the beat scrolls in from the right. Hide it in Settings.", m)
     }
 }
 struct QuickBar: View {
@@ -1571,7 +1610,10 @@ struct SettingsPage: View {
                         ModePicker()
                     }
                     note("Simple: the original ROLLBOX. LPD8: everything the RMX-1000 has, drawn as your controller.")
-                }.frame(height: 230)
+                    row("Waveform") {
+                        Toggle("Show the waveform while the test beat plays", isOn: $m.showWave).toggleStyle(.switch).controlSize(.small)
+                    }
+                }.frame(height: 270)
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
                     row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
                     row("") { HStack(spacing: 10) { Pill("Check now", height: 32) { u.check() }; if u.available != nil { Pill("Update now", fill: m.accent, height: 32) { u.install() } } } }
