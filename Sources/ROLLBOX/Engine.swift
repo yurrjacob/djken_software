@@ -278,8 +278,9 @@ final class Engine {
     // sounds
     var drums: [[Float]]; var drum = 1 // 0-3 drums, 4 horn, 5 laser, 6-9 your own sounds
     struct Voice { var buf = 0; var p: Float = 0; var rate: Float = 1; var g: Float = 0; var live = false; var fading = false }
-    var voices = [Voice](repeating: Voice(), count: 8), nextVoice = 0
+    var voices = [Voice](repeating: Voice(), count: 24), nextVoice = 0 // enough that 1/32 rolls never cut a hit short
     var held = [Bool](repeating: false, count: FX.allCases.count)
+    private var holds = [Int](repeating: 0, count: FX.allCases.count) // the same effect can be on two pads: it stops when the last one is let go
     var rollStack = [Int](repeating: -1, count: 8), rollDepth = 0
     var rollDiv: Double = 0, rollNext: Double = 0, rolling = false
     var pitchRise: Float = 0
@@ -402,9 +403,16 @@ final class Engine {
         rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
         if faster { for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true } } // only cut tails when hits get closer together
     }
+    private var lastStutter: FX = .stut4
+    private func startStutter(_ fx: FX) {
+        let lb = fx.stutterBeats!, len = lb * spb, bp = beatAt(n)
+        let gridStart = gridT0 + offset + ((bp / lb).rounded(.down) * lb - gridBeat) * spb // the slice that just started
+        stutLen = len; stutStart = snap && gridStart <= n && n - gridStart < len ? gridStart : n; stutOn = true
+    }
     private func press(_ id: Int) {
         guard let fx = FX(rawValue: id) else { return }
-        held[id] = true
+        holds[id] += 1; held[id] = true
+        if holds[id] > 1 { return } // already on from another pad
         if let d = fx.rollBeats {
             rollStack[min(rollDepth, 7)] = id; rollDepth = min(rollDepth + 1, 8)
             if oneRoll && rolling { switchRoll(d) } else { startRoll(d) }
@@ -419,29 +427,31 @@ final class Engine {
         case .dub: dub.on = true
         case .reverb: rev.on = true
         case .shimmer: shim.on = true
-        case .riser: riserOn = true; riser = 0
+        case .riser: if !riserOn { riser = 0 }; riserOn = true // already rising from the build-up: keep going
         case .horn: oneShot(4, 0.4 + k[4] * 0.6)
         case .laser: oneShot(5, 0.4 + k[4] * 0.6)
-        case .brake: brakeOn = true; rewindOn = false; tapeRate = 1; tapeGain = 1
-        case .rewind: rewindOn = true; brakeOn = false; tapeRate = 1; tapeGain = 1
-        case .stut2, .stut4, .stut8, .stut16:
-            let lb = fx.stutterBeats!, len = lb * spb, bp = beatAt(n)
-            let gridStart = gridT0 + offset + ((bp / lb).rounded(.down) * lb - gridBeat) * spb // the slice that just started
-            stutLen = len; stutStart = snap && gridStart <= n && n - gridStart < len ? gridStart : n; stutOn = true
-        case .buildup: buildOn = true; buildStart = beatAt(n); riserOn = true; riser = 0; startRoll(1)
+        case .brake: if !brakeOn && !rewindOn { tapeRate = 1; tapeGain = 1 }; brakeOn = true; rewindOn = false // carry on from wherever the track is
+        case .rewind: if !brakeOn && !rewindOn { tapeRate = 1; tapeGain = 1 }; rewindOn = true; brakeOn = false
+        case .stut2, .stut4, .stut8, .stut16: startStutter(fx); lastStutter = fx
+        case .buildup:
+            buildOn = true; buildStart = beatAt(n); if !riserOn { riser = 0 }; riserOn = true
+            if oneRoll && rolling { switchRoll(1) } else { startRoll(1) }
         case .echoout: eoOn = true; eoT = 0; outEcho.on = true
         case .own1, .own2, .own3, .own4: oneShot(6 + fx.ownSlot!, 0.5 + k[4] * 0.5)
         default: break
         }
     }
     private func release(_ id: Int) {
-        guard let fx = FX(rawValue: id) else { return }
+        guard let fx = FX(rawValue: id), holds[id] > 0 else { return }
+        holds[id] -= 1
+        if holds[id] > 0 { return } // still held on another pad
         held[id] = false
         if fx.rollBeats != nil {
             let wasPlaying = rollDepth > 0 && rollStack[rollDepth - 1] == id
             var j = 0
             for i in 0..<rollDepth where rollStack[i] != id { rollStack[j] = rollStack[i]; j += 1 }
             rollDepth = j
+            if buildOn { return } // the build-up owns the roll until it is let go
             if oneRoll && rolling && !wasPlaying && j > 0 { return } // let go of a pad underneath: the playing roll carries on untouched
             if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { oneRoll && rolling ? switchRoll(d) : startRoll(d) } else { rolling = false }
             return
@@ -455,12 +465,20 @@ final class Engine {
         case .dub: dub.on = false
         case .reverb: rev.on = false
         case .shimmer: shim.on = false
-        case .riser: riserOn = false
-        case .pitch: pitchRise = 0
-        case .brake: brakeOn = false
-        case .rewind: rewindOn = false
-        case .stut2, .stut4, .stut8, .stut16: stutOn = false
-        case .buildup: buildOn = false; riserOn = false; pitchRise = 0; if rollDepth == 0 { rolling = false }
+        case .riser: riserOn = buildOn // the build-up's noise keeps going
+        case .pitch: if !buildOn { pitchRise = 0 }
+        case .brake: brakeOn = false; rewindOn = held[FX.rewind.rawValue] // still holding Rewind: hand over to it
+        case .rewind: rewindOn = false; brakeOn = held[FX.brake.rawValue]
+        case .stut2, .stut4, .stut8, .stut16:
+            stutOn = false
+            // another stutter pad still held: go to that one (the most recently pressed if it is still down)
+            let others = [FX.stut2, .stut4, .stut8, .stut16].filter { held[$0.rawValue] }
+            if let next = others.contains(lastStutter) ? lastStutter : others.last { startStutter(next) }
+        case .buildup:
+            buildOn = false; riserOn = held[FX.riser.rawValue]
+            if !held[FX.pitch.rawValue] { pitchRise = 0 }
+            // back to the roll pad still held, at its own speed, or stop
+            if rollDepth > 0, let d = FX(rawValue: rollStack[rollDepth - 1])?.rollBeats { oneRoll ? switchRoll(d) : startRoll(d) } else { rolling = false }
         case .echoout: eoOn = false; outEcho.on = false
         default: break
         }
@@ -549,6 +567,7 @@ final class Engine {
             yl += (delay.ol + spiral.ol + dub.ol + rev.ol + shim.ol) * wet
             yr += (delay.or + spiral.or + dub.or + rev.or + shim.or) * wet
             // drum rolls
+            if rolling && rollNext - bp > max(rollDiv, 1) + 0.01 { rollNext = (bp / rollDiv).rounded(.up) * rollDiv } // tempo re-lock jumped: don't wait
             if rolling && bp >= rollNext {
                 hit(); rollNext += rollDiv
                 if rollNext < bp { rollNext = (bp / rollDiv).rounded(.up) * rollDiv }
