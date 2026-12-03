@@ -13,23 +13,50 @@ struct RollboxApp: App {
     @StateObject private var m = Model()
     var body: some Scene {
         WindowGroup("ROLLBOX") {
-            ContentView().environmentObject(m).frame(minWidth: 1100, minHeight: 720).preferredColorScheme(.dark)
+            ContentView().environmentObject(m).environmentObject(m.updater)
+                .frame(minWidth: 1100, minHeight: 740).preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
     }
 }
 
-// MARK: - Model
+// MARK: - Constants
 
 let SOUND_NAMES = ["Kick", "Snare", "Clap", "Hi-Hat"]
 struct KnobDef { let name: String; let def: Double; let eng: Int? }
 let KNOBS = [KnobDef(name: "SOUND", def: 0.375, eng: nil), KnobDef(name: "PITCH", def: 0.5, eng: 1), KnobDef(name: "DRUMS", def: 0.8, eng: 0),
              KnobDef(name: "FILTER", def: 0.5, eng: 6), KnobDef(name: "FX LEVEL", def: 0.6, eng: 4), KnobDef(name: "TIME", def: 0.4, eng: 2),
              KnobDef(name: "FEEDBACK", def: 0.55, eng: 3), KnobDef(name: "SPACE", def: 0.5, eng: 5)]
-let PAD_KEYS = ["a", "s", "d", "f", "z", "x", "c", "v"]
 let COLORS = ["#9d5cff", "#ff6a1f", "#22d3ee", "#ff4fa3", "#3ddc97", "#ff4d5e", "#facc15", "#f2f2f4"]
 
+// Things a control can do. Stored as numbers: pads 0-7, knobs 100-107, tap 200, sounds 300-303.
+enum Target {
+    static func name(_ t: Int) -> String {
+        switch t {
+        case 0..<8: return "Pad \(t + 1)"
+        case 100..<108: return "Knob \(t - 99)"
+        case 200: return "Tap tempo"
+        default: return "Pick \(SOUND_NAMES[t - 300])"
+        }
+    }
+    static func does(_ t: Int, _ m: Model) -> String {
+        switch t {
+        case 0..<8: return m.fx(t).name
+        case 100..<108: return KNOBS[t - 100].name.capitalized
+        case 200: return "Sets the BPM by hand"
+        default: return "Drum sound for rolls"
+        }
+    }
+    static let all = Array(0..<8) + Array(100..<108) + [200, 300, 301, 302, 303]
+    static let defaultKeys: [String: Int] = ["a": 0, "s": 1, "d": 2, "f": 3, "z": 4, "x": 5, "c": 6, "v": 7, "t": 200, "q": 300, "w": 301, "e": 302, "r": 303]
+}
+
+enum Tab: String, CaseIterable { case play = "Play", mapping = "Mapping", settings = "Settings" }
+
+// MARK: - Model
+
 final class Model: ObservableObject {
+    @Published var tab = Tab.play
     @Published var bpmText = "···"
     @Published var stateText = "LISTENING"
     @Published var locked = false
@@ -40,24 +67,26 @@ final class Model: ObservableObject {
     @Published var slots: [FX]
     @Published var audioText = "Open rekordbox"
     @Published var audioOK = false
-    @Published var midiText = "Plug in LPD8"
-    @Published var midiOK = false
+    @Published var audioSilent = false
+    @Published var midiDevices: [String] = []
+    @Published var midiLog: [String] = []
     @Published var recording = false
     @Published var recNote = ""
-    @Published var learning = false
-    @Published var armed: Int? = nil // 0-7 pads, 100+ knobs
+    @Published var demoOn = false
+    @Published var learnTarget: Int? = nil
+    @Published var learnMidi = true
+    @Published var midiMap: [String: Int] { didSet { UserDefaults.standard.set(midiMap, forKey: "midimap") } }
+    @Published var keyMap: [String: Int] { didSet { UserDefaults.standard.set(keyMap, forKey: "keymap") } }
     @Published var accentHex: String { didSet { UserDefaults.standard.set(accentHex, forKey: "accent") } }
     @Published var volume: Double { didSet { UserDefaults.standard.set(volume, forKey: "volume"); send(Event(kind: .vol, a: volume)) } }
     @Published var timing: Double { didSet { UserDefaults.standard.set(timing, forKey: "timing"); send(Event(kind: .offset, a: timing)) } }
-    @Published var showSettings = false
 
-    let io = AudioIO(), midi = MIDIIn()
+    let io = AudioIO(), midi = MIDIIn(), demo = DemoPlayer(), updater = Updater()
     private(set) var engine: Engine?
     private var tempo: Tempo?
     private var held = [Set<String>](repeating: [], count: 8)
-    private var map: [String: Int] = (UserDefaults.standard.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]
     private var timers: [Timer] = [], analysis: DispatchSourceTimer?
-    private var lastClock = Date.distantPast, clockOn = false
+    private var lastClock = Date.distantPast, clockOn = false, lastSound = Date()
     private var recFile: AVAudioFile?, recRead = 0
 
     var accent: Color { Color(hex: accentHex) }
@@ -68,6 +97,8 @@ final class Model: ObservableObject {
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
         let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
         slots = saved.count == 4 ? saved : [.hpfecho, .crushecho, .riser, .reverb]
+        midiMap = (d.dictionary(forKey: "midimap") as? [String: Int]) ?? [:]
+        keyMap = (d.dictionary(forKey: "keymap") as? [String: Int]) ?? Target.defaultKeys
         accentHex = d.string(forKey: "accent") ?? COLORS[0]
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
@@ -75,16 +106,14 @@ final class Model: ObservableObject {
         midi.onNote = { [weak self] n, on in DispatchQueue.main.async { self?.midiNote(n, on) } }
         midi.onCC = { [weak self] c, v in DispatchQueue.main.async { self?.midiCC(c, v) } }
         midi.onClock = { [weak self] b in DispatchQueue.main.async { self?.lastClock = Date(); self?.clockOn = true; self?.send(Event(kind: .clock, a: b)) } }
-        midi.onDevices = { [weak self] names in DispatchQueue.main.async {
-            let lpd = names.first { $0.lowercased().contains("lpd") }
-            self?.midiOK = !names.isEmpty; self?.midiText = lpd.map { _ in "LPD8" } ?? names.first ?? "Plug in LPD8"
-        } }
+        midi.onDevices = { [weak self] names in DispatchQueue.main.async { self?.midiDevices = names } }
         midi.start()
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.pollAudio() })
         timers.append(Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.refresh() })
         pollAudio()
+        updater.startChecking()
         NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] ev in self?.key(ev) == true ? nil : ev }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.io.stop() }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.io.stop(); self?.demo.stop() }
     }
 
     private func attach(_ e: Engine) {
@@ -95,13 +124,24 @@ final class Model: ObservableObject {
         a.schedule(deadline: .now() + 1, repeating: 1); a.setEventHandler { t.analyze() }; a.resume(); analysis = a
         for i in 0..<8 { sendKnob(i) }
         send(Event(kind: .vol, a: volume)); send(Event(kind: .offset, a: timing))
+        bpmText = "···"; lastSound = Date()
     }
     private func pollAudio() {
+        guard !demoOn else { return }
         io.poll()
         switch io.state {
         case .running(let dev): audioOK = true; audioText = "rekordbox → \(dev)"
         case .waiting(let s): audioOK = false; audioText = s
         case .failed(let s): audioOK = false; audioText = s
+        }
+    }
+    func toggleDemo() {
+        if demoOn {
+            demo.stop(); demoOn = false; engine = nil; pollAudio()
+        } else {
+            io.stop()
+            do { attach(try demo.start()); demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
+            catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
     }
     private func refresh() {
@@ -113,6 +153,8 @@ final class Model: ObservableObject {
         stateText = e.tapMode ? "TAPPED" : e.clockBpm > 0 ? "MIDI CLOCK" : e.locked ? "LOCKED" : "LISTENING"
         let b = e.statBeat, f = b - b.rounded(.down)
         beat = f < 0.4 ? ((Int(b.rounded(.down)) % 4) + 4) % 4 : -1
+        if e.pkIn > 0.003 { lastSound = Date() }; e.pkIn = 0
+        audioSilent = !demoOn && audioOK && Date().timeIntervalSince(lastSound) > 8
         drainRecording()
     }
     func send(_ ev: Event) { engine?.post(ev) }
@@ -120,7 +162,6 @@ final class Model: ObservableObject {
     // pads: 0-3 rolls, 4-7 effect slots
     func fx(_ i: Int) -> FX { i < 4 ? [.r1, .r2, .r4, .r8][i] : slots[i - 4] }
     func on(_ i: Int, _ src: String) {
-        if learning { armed = i; return }
         let first = held[i].isEmpty; held[i].insert(src)
         if first { send(Event(kind: .padOn, id: fx(i).rawValue)); padsOn[i] = true }
     }
@@ -132,7 +173,6 @@ final class Model: ObservableObject {
         for src in held[s + 4] { off(s + 4, src) }
         slots[s] = f; UserDefaults.standard.set(slots.map(\.rawValue), forKey: "slots")
     }
-
     func setKnob(_ i: Int, _ v: Double) {
         knobs[i] = min(1, max(0, v)); sendKnob(i)
         UserDefaults.standard.set(knobs, forKey: "knobs")
@@ -150,35 +190,64 @@ final class Model: ObservableObject {
         default: return "\(Int((v * 100).rounded()))"
         }
     }
-
     func tap() { send(Event(kind: .tap, a: 0.012)) }
+    func pickSound(_ s: Int) { setKnob(0, (Double(s) + 0.5) / 4) }
 
-    // MIDI: LPD8 factory notes 36-43 and CC 70-77 (mk2) or 1-8 (mk1), plus anything learned
+    // a control fired (from MIDI or keyboard)
+    private func fire(_ t: Int, down: Bool, src: String) {
+        switch t {
+        case 0..<8: down ? on(t, src) : off(t, src)
+        case 200: if down { tap() }
+        case 300..<304: if down { pickSound(t - 300) }
+        default: break
+        }
+    }
+
+    // MIDI: learned mappings first, then the LPD8 factory layout (notes 36-43, CC 70-77 on mk2 or 1-8 on mk1)
+    func midiLabel(_ t: Int) -> String {
+        if let k = midiMap.first(where: { $0.value == t })?.key { return (k.hasPrefix("n") ? "Note " : "CC ") + k.dropFirst() }
+        switch t { case 0..<8: return "Note \(36 + t)"; case 100..<108: return "CC \(70 + t - 100)"; default: return "Not set" }
+    }
+    func keyLabel(_ t: Int) -> String { keyMap.first(where: { $0.value == t }).map { $0.key == " " ? "Space" : $0.key.uppercased() } ?? "Not set" }
+    private func log(_ s: String) { midiLog.insert(s, at: 0); if midiLog.count > 8 { midiLog.removeLast() } }
+
     private func midiNote(_ n: Int, _ isOn: Bool) {
-        if learning, isOn, let a = armed { bind("n\(n)", a); return }
-        guard let i = map["n\(n)"] ?? ((36...43).contains(n) ? n - 36 : nil), i < 8 else { return }
-        isOn ? on(i, "midi\(n)") : off(i, "midi\(n)")
+        let t = midiMap["n\(n)"] ?? ((36...43).contains(n) && !midiMap.values.contains(n - 36) ? n - 36 : nil)
+        if isOn { log("Note \(n)" + (t.map { " → " + Target.name($0) } ?? "")) }
+        if let l = learnTarget, learnMidi, isOn { bindMidi("n\(n)", l); return }
+        if let t { fire(t, down: isOn, src: "midi\(n)") }
     }
     private func midiCC(_ c: Int, _ v: Int) {
-        if learning, let a = armed { bind("c\(c)", a); return }
-        let m = map["c\(c)"].map { $0 - 100 }
-        guard let i = m ?? ((70...77).contains(c) ? c - 70 : (1...8).contains(c) ? c - 1 : nil), (0..<8).contains(i) else { return }
-        setKnob(i, Double(v) / 127)
+        let def = (70...77).contains(c) ? 100 + c - 70 : (1...8).contains(c) ? 100 + c - 1 : nil
+        let t = midiMap["c\(c)"] ?? (def.flatMap { midiMap.values.contains($0) ? nil : $0 })
+        log("CC \(c) = \(v)" + (t.map { " → " + Target.name($0) } ?? ""))
+        if let l = learnTarget, learnMidi { bindMidi("c\(c)", l); return }
+        guard let t else { return }
+        if (100..<108).contains(t) { setKnob(t - 100, Double(v) / 127) } else { fire(t, down: v >= 64, src: "cc\(c)") }
     }
-    private func bind(_ key: String, _ target: Int) {
-        map = map.filter { $0.value != target }; map[key] = target; armed = nil
-        UserDefaults.standard.set(map, forKey: "midimap")
+    private func bindMidi(_ key: String, _ t: Int) {
+        var m = midiMap.filter { $0.value != t }; m[key] = t; midiMap = m; learnTarget = nil
     }
-    func resetMap() { map = [:]; UserDefaults.standard.removeObject(forKey: "midimap") }
+    func learn(_ t: Int, midi: Bool) {
+        if learnTarget == t && learnMidi == midi { learnTarget = nil } else { learnTarget = t; learnMidi = midi }
+    }
+    func clearMapping(_ t: Int) { midiMap = midiMap.filter { $0.value != t }; keyMap = keyMap.filter { $0.value != t } }
+    func resetMappings() { midiMap = [:]; keyMap = Target.defaultKeys }
 
-    // keyboard: Q W E R sound, A S D F rolls, Z X C V effects, T tap
+    // keyboard
     private func key(_ ev: NSEvent) -> Bool {
-        guard !showSettings, !ev.modifierFlags.contains(.command), let ch = ev.charactersIgnoringModifiers?.lowercased() else { return false }
+        guard !ev.modifierFlags.contains(.command), let ch = ev.charactersIgnoringModifiers?.lowercased(), !ch.isEmpty else { return false }
+        if let l = learnTarget {
+            if ev.keyCode == 53 { if ev.type == .keyDown { learnTarget = nil }; return true } // Esc cancels
+            if !learnMidi {
+                if ev.type == .keyDown { var m = keyMap.filter { $0.value != l }; m[ch] = l; keyMap = m; learnTarget = nil }
+                return true
+            }
+        }
+        guard let t = keyMap[ch] else { return false }
         if ev.type == .keyDown && ev.isARepeat { return true }
-        if let s = ["q", "w", "e", "r"].firstIndex(of: ch) { if ev.type == .keyDown { setKnob(0, (Double(s) + 0.5) / 4) }; return true }
-        if ch == "t" { if ev.type == .keyDown { tap() }; return true }
-        if let i = PAD_KEYS.firstIndex(of: ch) { ev.type == .keyDown ? on(i, "key") : off(i, "key"); return true }
-        return false
+        fire(t, down: ev.type == .keyDown, src: "key-\(ch)")
+        return true
     }
 
     // recording to Music/ROLLBOX
@@ -209,23 +278,43 @@ final class Model: ObservableObject {
     }
 }
 
-// MARK: - Views
+// MARK: - Shell
+
+let BG = Color(hex: "#0b0a10"), CARD = Color(hex: "#14121b"), CARD2 = Color(hex: "#1c1925"), LINE = Color(hex: "#2a2635"), OK = Color(hex: "#3ddc97"), BAD = Color(hex: "#ff4d5e")
+let PERMISSION_URL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!
 
 struct ContentView: View {
     @EnvironmentObject var m: Model
+    @EnvironmentObject var u: Updater
     var body: some View {
         ZStack {
-            Color(hex: "#0b0a10").ignoresSafeArea()
+            BG.ignoresSafeArea()
             VStack(spacing: 0) {
-                Header().padding(.horizontal, 32).padding(.top, 26)
-                Spacer()
-                Unit()
-                Spacer()
-                Footer().padding(.bottom, 22)
+                if u.available != nil { UpdateBar() }
+                Header().padding(.horizontal, 32).padding(.top, 22)
+                Group {
+                    switch m.tab {
+                    case .play: VStack { Spacer(); Unit(); Spacer() }
+                    case .mapping: MappingView().padding(.top, 24)
+                    case .settings: SettingsView().padding(.top, 24)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Footer().padding(.bottom, 20)
             }
         }
         .tint(m.accent)
-        .sheet(isPresented: $m.showSettings) { SettingsView().environmentObject(m) }
+    }
+}
+
+struct UpdateBar: View {
+    @EnvironmentObject var u: Updater
+    @EnvironmentObject var m: Model
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(u.busy ? u.status : "A new version of ROLLBOX is ready.").font(.system(size: 13, weight: .medium))
+            if !u.busy { Chip("Update now", fill: m.accent, text: Color(hex: m.accentHex).isLight ? .black : .white) { u.install() } }
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 10).background(m.accent.opacity(0.18))
     }
 }
 
@@ -233,36 +322,68 @@ struct Header: View {
     @EnvironmentObject var m: Model
     var body: some View {
         ZStack {
-            HStack {
+            HStack(spacing: 28) {
                 Text("ROLLBOX").font(.system(size: 13, weight: .bold)).tracking(4)
+                HStack(spacing: 4) {
+                    ForEach(Tab.allCases, id: \.self) { t in
+                        Button { m.tab = t } label: {
+                            Text(t.rawValue).font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(m.tab == t ? Color.white : Color.white.opacity(0.45))
+                                .padding(.horizontal, 14).frame(height: 32)
+                                .background(Capsule().fill(m.tab == t ? CARD2 : Color.clear))
+                                .overlay(Capsule().stroke(m.tab == t ? LINE : Color.clear))
+                        }.buttonStyle(.plain)
+                    }
+                }
                 Spacer()
-                if m.tapMode { Chip("AUTO") { m.send(Event(kind: .auto)) } }
-                Chip(m.recording ? "● REC" : "REC", fill: m.recording ? Color(hex: "#ff4d5e") : nil) { m.toggleRec() }
-                Chip("⚙︎") { m.showSettings = true }
+                if m.tapMode { Chip("AUTO BPM") { m.send(Event(kind: .auto)) } }
+                Chip(m.demoOn ? "■ Stop test beat" : "▶ Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil) { m.toggleDemo() }
+                Chip(m.recording ? "● REC" : "REC", fill: m.recording ? BAD : nil) { m.toggleRec() }
             }
-            VStack(spacing: 8) {
-                Text(m.bpmText).font(.system(size: 56, weight: .semibold, design: .rounded)).monospacedDigit()
+            VStack(spacing: 6) {
+                Text(m.bpmText).font(.system(size: 52, weight: .semibold, design: .rounded)).monospacedDigit()
                     .foregroundStyle(m.bpmText == "···" ? Color.white.opacity(0.25) : .white)
                 HStack(spacing: 10) {
                     Text(m.stateText).font(.system(size: 11, weight: .semibold)).tracking(2)
                     HStack(spacing: 6) { ForEach(0..<4, id: \.self) { i in Circle().fill(i == m.beat ? m.accent : Color.white.opacity(0.15)).frame(width: 6, height: 6) } }
-                }.foregroundStyle(m.locked ? Color(hex: "#3ddc97") : Color.white.opacity(0.45))
+                }.foregroundStyle(m.locked ? OK : Color.white.opacity(0.45))
             }
-            .contentShape(Rectangle()).onTapGesture { m.tap() }.help("Click or press T to tap the tempo")
+            .contentShape(Rectangle()).onTapGesture { m.tap() }.help("Click to tap the tempo")
         }
     }
 }
 
 struct Chip: View {
-    let title: String, fill: Color?, action: () -> Void
-    init(_ t: String, fill: Color? = nil, action: @escaping () -> Void) { title = t; self.fill = fill; self.action = action }
+    let title: String, fill: Color?, text: Color, action: () -> Void
+    init(_ t: String, fill: Color? = nil, text: Color = .white, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.action = action }
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12, weight: .semibold)).tracking(1).padding(.horizontal, 16).frame(height: 36)
-                .background(Capsule().fill(fill ?? Color(hex: "#1c1925"))).overlay(Capsule().stroke(Color(hex: "#2a2635")))
+            Text(title).font(.system(size: 12, weight: .semibold)).tracking(0.5).foregroundStyle(text).padding(.horizontal, 16).frame(height: 34)
+                .background(Capsule().fill(fill ?? CARD2)).overlay(Capsule().stroke(LINE))
         }.buttonStyle(.plain)
     }
 }
+
+struct Footer: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        let lpd = m.midiDevices.first { $0.lowercased().contains("lpd") }
+        HStack(spacing: 28) {
+            Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8" : m.midiDevices.first ?? "No controller (keyboard and mouse still work)")
+            Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox yet" : m.audioText)
+            if m.audioSilent { Button("Allow audio") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link) }
+            if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(.white.opacity(0.7)) }
+        }.font(.system(size: 12))
+    }
+}
+struct Status: View {
+    let ok: Bool, text: String
+    var body: some View {
+        HStack(spacing: 8) { Circle().fill(ok ? OK : BAD).frame(width: 7, height: 7); Text(text).foregroundStyle(.white.opacity(0.5)) }
+    }
+}
+
+// MARK: - Play
 
 struct Unit: View {
     @EnvironmentObject var m: Model
@@ -275,10 +396,10 @@ struct Unit: View {
                     Label2("DRUM ROLLS"); Spacer()
                     HStack(spacing: 6) {
                         ForEach(0..<4, id: \.self) { s in
-                            Button { m.setKnob(0, (Double(s) + 0.5) / 4) } label: {
+                            Button { m.pickSound(s) } label: {
                                 Text(SOUND_NAMES[s].uppercased()).font(.system(size: 11, weight: .bold)).tracking(1).padding(.horizontal, 11).padding(.vertical, 5)
                                     .foregroundStyle(m.sound == s ? Color.black : Color.white.opacity(0.5))
-                                    .background(Capsule().fill(m.sound == s ? Color.white : Color.clear)).overlay(Capsule().stroke(Color(hex: "#2a2635")))
+                                    .background(Capsule().fill(m.sound == s ? Color.white : Color.clear)).overlay(Capsule().stroke(LINE))
                             }.buttonStyle(.plain)
                         }
                     }
@@ -290,8 +411,8 @@ struct Unit: View {
             }.padding(.top, 26)
         }
         .padding(32)
-        .background(RoundedRectangle(cornerRadius: 28).fill(Color(hex: "#14121b")))
-        .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color(hex: "#2a2635")))
+        .background(RoundedRectangle(cornerRadius: 28).fill(CARD))
+        .overlay(RoundedRectangle(cornerRadius: 28).stroke(LINE))
         .shadow(color: .black.opacity(0.5), radius: 40, y: 30)
     }
 }
@@ -310,12 +431,11 @@ struct PadView: View {
         ZStack(alignment: .bottomLeading) {
             RoundedRectangle(cornerRadius: 18)
                 .fill(on ? AnyShapeStyle(LinearGradient(colors: [m.accent.mix(.white, 0.22), m.accent.mix(.black, 0.18)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                         : AnyShapeStyle(Color(hex: "#1c1925")))
-                .overlay(RoundedRectangle(cornerRadius: 18).stroke(on ? m.accent.mix(.white, 0.35) : Color(hex: "#2a2635"),
-                                                                   style: StrokeStyle(lineWidth: m.learning && m.armed == i ? 2 : 1, dash: m.learning && m.armed == i ? [5] : [])))
+                         : AnyShapeStyle(CARD2))
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(on ? m.accent.mix(.white, 0.35) : LINE))
                 .shadow(color: on ? m.accent.opacity(0.45) : .clear, radius: 20)
             VStack(alignment: .leading) {
-                Text("\(i + 1) · \(PAD_KEYS[i].uppercased())").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.65 : 0.3)
+                Text("\(i + 1) · \(m.keyLabel(i))").font(.system(size: 11, weight: .semibold)).opacity(on ? 0.65 : 0.3)
                 Spacer()
                 Text(m.fx(i).name).font(.system(size: 15, weight: .semibold))
             }.foregroundStyle(on ? txt : .white).padding(14)
@@ -341,7 +461,7 @@ struct KnobView: View {
     let i: Int
     @State private var start: Double? = nil
     var body: some View {
-        let v = m.knobs[i], armed = m.learning && m.armed == 100 + i
+        let v = m.knobs[i]
         VStack(spacing: 8) {
             ZStack {
                 Circle().trim(from: 0, to: 0.75).stroke(Color(hex: "#2c2838"), style: StrokeStyle(lineWidth: 5, lineCap: .round)).rotationEffect(.degrees(135))
@@ -349,67 +469,132 @@ struct KnobView: View {
                 Text(m.knobText(i)).font(.system(size: 12, weight: .semibold)).monospacedDigit()
             }
             .frame(width: 52, height: 52)
-            .overlay(Circle().stroke(m.accent, style: StrokeStyle(lineWidth: 2, dash: [4])).padding(-6).opacity(armed ? 1 : 0))
             Text("K\(i + 1) \(KNOBS[i].name)").font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
         }
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { g in
-                if m.learning { m.armed = 100 + i; return }
-                if start == nil { start = v }
-                m.setKnob(i, start! - g.translation.height / 180)
-            }
+            .onChanged { g in if start == nil { start = v }; m.setKnob(i, start! - g.translation.height / 180) }
             .onEnded { _ in start = nil })
         .onTapGesture(count: 2) { m.setKnob(i, KNOBS[i].def) }
     }
 }
 
-struct Footer: View {
+// MARK: - Mapping
+
+struct MappingView: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        HStack(spacing: 28) {
-            Status(ok: m.midiOK, text: m.midiText)
-            Status(ok: m.audioOK, text: m.audioText)
-            if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(.white.opacity(0.7)) }
-            if m.learning { Text("Learn: click a pad or knob, then hit it on the LPD8").foregroundStyle(.white) ; Chip("DONE") { m.learning = false; m.armed = nil } }
-        }.font(.system(size: 12))
+        HStack(alignment: .top, spacing: 24) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Controls").font(.system(size: 18, weight: .semibold)); Spacer()
+                    Chip("Reset to LPD8 defaults") { m.resetMappings() }
+                }.padding(.bottom, 6)
+                Text("Click a box, then hit a pad, turn a knob or press a key. Esc cancels.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.5)).padding(.bottom, 14)
+                HStack { col("CONTROL", 130); col("WHAT IT DOES", 180); col("LPD8 / MIDI", 150); col("KEYBOARD", 120); Spacer() }.padding(.horizontal, 14).padding(.bottom, 6)
+                ScrollView {
+                    VStack(spacing: 6) { ForEach(Target.all, id: \.self) { MapRow(t: $0) } }
+                }
+            }
+            .padding(24).frame(width: 690).background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Test your controller").font(.system(size: 18, weight: .semibold))
+                Text(m.midiDevices.isEmpty ? "No MIDI controller plugged in. Everything still works with the mouse and keyboard, and Test beat lets you hear it." : "Connected: " + m.midiDevices.joined(separator: ", "))
+                    .font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
+                Label2("INCOMING").padding(.top, 6)
+                VStack(alignment: .leading, spacing: 6) {
+                    if m.midiLog.isEmpty { Text("Hit a pad or turn a knob…").foregroundStyle(.white.opacity(0.35)) }
+                    ForEach(Array(m.midiLog.enumerated()), id: \.offset) { i, s in
+                        Text(s).font(.system(size: 13, design: .monospaced)).foregroundStyle(i == 0 ? m.accent : .white.opacity(0.6))
+                    }
+                }
+                Spacer()
+            }
+            .padding(24).frame(width: 320).frame(maxHeight: .infinity).background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
+        }
+        .padding(.horizontal, 32).padding(.bottom, 16)
     }
+    func col(_ s: String, _ w: CGFloat) -> some View { Label2(s).frame(width: w, alignment: .leading) }
 }
-struct Status: View {
-    let ok: Bool, text: String
+
+struct MapRow: View {
+    @EnvironmentObject var m: Model
+    let t: Int
     var body: some View {
-        HStack(spacing: 8) { Circle().fill(ok ? Color(hex: "#3ddc97") : Color(hex: "#ff4d5e")).frame(width: 7, height: 7); Text(text).foregroundStyle(.white.opacity(0.5)) }
+        HStack {
+            Text(Target.name(t)).font(.system(size: 13, weight: .semibold)).frame(width: 130, alignment: .leading)
+            Text(Target.does(t, m)).font(.system(size: 13)).foregroundStyle(.white.opacity(0.55)).frame(width: 180, alignment: .leading)
+            cell(midi: true).frame(width: 150, alignment: .leading)
+            cell(midi: false).frame(width: 120, alignment: .leading).opacity((100..<108).contains(t) ? 0 : 1)
+            Spacer()
+            Button { m.clearMapping(t) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.35)) }
+                .buttonStyle(.plain).help("Clear")
+        }
+        .padding(.horizontal, 14).frame(height: 40)
+        .background(RoundedRectangle(cornerRadius: 10).fill(CARD2.opacity(0.6)))
+    }
+    func cell(midi: Bool) -> some View {
+        let active = m.learnTarget == t && m.learnMidi == midi
+        let label = active ? (midi ? "Hit a control…" : "Press a key…") : midi ? m.midiLabel(t) : m.keyLabel(t)
+        return Button { m.learn(t, midi: midi) } label: {
+            Text(label).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 12).frame(height: 28)
+                .foregroundStyle(active ? Color.white : label == "Not set" ? Color.white.opacity(0.3) : Color.white)
+                .background(Capsule().fill(active ? m.accent.opacity(0.35) : BG))
+                .overlay(Capsule().stroke(active ? m.accent : LINE))
+        }.buttonStyle(.plain)
     }
 }
 
+// MARK: - Settings
+
 struct SettingsView: View {
     @EnvironmentObject var m: Model
+    @EnvironmentObject var u: Updater
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Settings").font(.system(size: 18, weight: .semibold))
-            row("Color") {
-                HStack(spacing: 8) {
-                    ForEach(COLORS, id: \.self) { c in
-                        Circle().fill(Color(hex: c)).frame(width: 26, height: 26)
-                            .overlay(Circle().stroke(Color.white, lineWidth: m.accentHex == c ? 2 : 0).padding(-3))
-                            .onTapGesture { m.accentHex = c }
+        VStack(alignment: .leading, spacing: 22) {
+            section("Look") {
+                row("Color") {
+                    HStack(spacing: 10) {
+                        ForEach(COLORS, id: \.self) { c in
+                            Circle().fill(Color(hex: c)).frame(width: 26, height: 26)
+                                .overlay(Circle().stroke(Color.white, lineWidth: m.accentHex == c ? 2 : 0).padding(-3))
+                                .onTapGesture { m.accentHex = c }
+                        }
+                        ColorPicker("", selection: Binding(get: { m.accent }, set: { m.accentHex = $0.hex }), supportsOpacity: false).labelsHidden()
                     }
-                    ColorPicker("", selection: Binding(get: { m.accent }, set: { m.accentHex = $0.hex }), supportsOpacity: false).labelsHidden()
                 }
             }
-            row("Volume") { Slider(value: $m.volume, in: 0...1.5) }
-            row("Drum timing") { Slider(value: $m.timing, in: -40...40) }
-            row("Tempo") { HStack { Chip("÷2") { m.send(Event(kind: .scale, a: 0.5)) }; Chip("×2") { m.send(Event(kind: .scale, a: 2)) }; Chip("AUTO") { m.send(Event(kind: .auto)) } } }
-            row("Controller") { HStack { Chip("MIDI LEARN") { m.learning = true; m.showSettings = false }; Chip("RESET") { m.resetMap() } } }
-            Text("Keyboard: Q W E R pick the drum, A S D F play rolls, Z X C V play effects, T taps the tempo.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.55))
-            Text("Drum timing: move it if drums land early or late.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.55))
-            HStack { Spacer(); Button("Done") { m.showSettings = false }.keyboardShortcut(.defaultAction) }
+            section("Sound") {
+                row("Volume") { Slider(value: $m.volume, in: 0...1.5) }
+                row("Drum timing") { Slider(value: $m.timing, in: -40...40) }
+                hint("Move drum timing if rolls land early or late.")
+                row("Tempo") { HStack { Chip("÷2") { m.send(Event(kind: .scale, a: 0.5)) }; Chip("×2") { m.send(Event(kind: .scale, a: 2)) }; Chip("Auto BPM") { m.send(Event(kind: .auto)) } } }
+                row("Permission") { Chip("Open audio permission") { NSWorkspace.shared.open(PERMISSION_URL) } }
+                hint("If ROLLBOX can't hear rekordbox, switch ROLLBOX on under Screen & System Audio Recording.")
+            }
+            section("Updates") {
+                row("Version") {
+                    HStack(spacing: 12) {
+                        Text(u.versionText).monospacedDigit()
+                        Chip("Check now") { u.check() }
+                        if u.available != nil { Chip("Update now", fill: m.accent) { u.install() } }
+                        Text(u.status).foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                hint("ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top: one click updates it.")
+            }
         }
-        .padding(28).frame(width: 520)
+        .padding(28).frame(width: 640, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 22).fill(CARD)).overlay(RoundedRectangle(cornerRadius: 22).stroke(LINE))
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+    func section<V: View>(_ t: String, @ViewBuilder _ v: () -> V) -> some View {
+        VStack(alignment: .leading, spacing: 12) { Label2(t.uppercased()); v() }
     }
     func row<V: View>(_ label: String, @ViewBuilder _ v: () -> V) -> some View {
-        HStack { Text(label).foregroundStyle(.white.opacity(0.55)).frame(width: 110, alignment: .leading); v() }
+        HStack { Text(label).foregroundStyle(.white.opacity(0.55)).frame(width: 110, alignment: .leading); v() }.font(.system(size: 13))
     }
+    func hint(_ s: String) -> some View { Text(s).font(.system(size: 12)).foregroundStyle(.white.opacity(0.4)).padding(.leading, 110) }
 }
 
 // MARK: - Color helpers

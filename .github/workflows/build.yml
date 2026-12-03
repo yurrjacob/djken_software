@@ -16,6 +16,7 @@ jobs:
           mkdir -p $APP/Contents/MacOS
           cp .build/apple/Products/Release/ROLLBOX $APP/Contents/MacOS/
           cp Info.plist $APP/Contents/
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" -c "Set :CFBundleShortVersionString 1.${{ github.run_number }}" $APP/Contents/Info.plist
           mkdir -p AppIcon.iconset $APP/Contents/Resources
           for z in 16 32 128 256 512; do
             sips -z $z $z icon/icon-1024.png --out AppIcon.iconset/icon_${z}x${z}.png >/dev/null
@@ -29,5 +30,5 @@ jobs:
       - name: Publish download
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
+          gh release create build-${{ github.run_number }} ROLLBOX.zip --latest --title "ROLLBOX 1.${{ github.run_number }}" --notes "Download ROLLBOX.zip, unzip, drag ROLLBOX to Applications. Already installed? ROLLBOX updates itself."
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest ROLLBOX.zip --title "ROLLBOX (latest)" --notes "Download ROLLBOX.zip, unzip, drag ROLLBOX to Applications."

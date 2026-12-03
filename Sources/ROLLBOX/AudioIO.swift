@@ -103,7 +103,8 @@ final class AudioIO {
         if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p); procID = nil }
         if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID); aggID = AudioObjectID(kAudioObjectUnknown) }
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID); tapID = AudioObjectID(kAudioObjectUnknown) }
-        watched = []; currentDevice = AudioObjectID(kAudioObjectUnknown)
+        watched = []; currentDevice = AudioObjectID(kAudioObjectUnknown); engine = nil
+        state = .waiting("Open rekordbox")
     }
 
     // MARK: Core Audio lookups
