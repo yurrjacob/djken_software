@@ -66,8 +66,8 @@ final class Model: ObservableObject {
     init() {
         let d = UserDefaults.standard
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
-        slots = ((d.array(forKey: "slots") as? [Int]) ?? [5, 7, 8, 15]).compactMap { FX(rawValue: $0) }
-        if slots.count != 4 { slots = [.hpfecho, .crushecho, .riser, .reverb] }
+        let saved = ((d.array(forKey: "slots") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }
+        slots = saved.count == 4 ? saved : [.hpfecho, .crushecho, .riser, .reverb]
         accentHex = d.string(forKey: "accent") ?? COLORS[0]
         volume = d.object(forKey: "volume") as? Double ?? 1
         timing = d.object(forKey: "timing") as? Double ?? 0
