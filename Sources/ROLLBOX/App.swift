@@ -1028,6 +1028,7 @@ struct ModePicker: View {
                     .background { if on { Capsule().fill(m.accent).matchedGeometryEffect(id: "mode", in: ns).shadow(color: m.accent.opacity(0.45), radius: 8) } }
                     .contentShape(Capsule())
                 }.buttonStyle(.plain)
+                .explains(md == .simple ? "Simple: the original ROLLBOX. Hold any pad to play its effect." : "LPD8: everything the RMX-1000 has, drawn as your controller.", m)
             }
         }
         .padding(3).background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
@@ -1106,33 +1107,49 @@ struct ControlsStrip: View {
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             group("X-PAD", "HOLD: a roll keeps going after you let go. MUTE: drums go silent. BANK B: a second, harder drum kit. DIVIDE: a held roll doubles in speed every bar, like a snare build.") {
-                HStack(spacing: 6) { Chip("HOLD", $m.xHold); Chip("MUTE", $m.xMute) }
-                HStack(spacing: 6) { Chip("BANK B", $m.bankB); Chip("DIVIDE", $m.divide) }
+                HStack(spacing: 6) {
+                    Chip("HOLD", $m.xHold).explains("HOLD: a drum roll keeps going after you let go of the pad. Turn HOLD off, or hold pad 8, to stop it.", m)
+                    Chip("MUTE", $m.xMute).explains("MUTE: silences ROLLBOX's drums so you can drop them out, then bring them back.", m)
+                }
+                HStack(spacing: 6) {
+                    Chip("BANK B", $m.bankB).explains("BANK B: swaps to a second drum kit that sounds harder and more electronic. Off = the normal kit.", m)
+                    Chip("DIVIDE", $m.divide).explains("DIVIDE: a held roll doubles in speed every bar (1/4, 1/8, 1/16...), like a snare build-up.", m)
+                }
             }
             sep
             group("LOOP", "OVERDUB: the drums you tap get recorded into a 1-bar loop that keeps playing. DELETE clears it.") {
-                Chip("OVERDUB", $m.overdub)
-                Pill("DELETE", height: 28) { m.deleteOverdub() }
+                Chip("OVERDUB", $m.overdub).explains("OVERDUB: while it's on, drums you tap get recorded into a 1-bar loop that keeps playing.", m)
+                Pill("DELETE", height: 28) { m.deleteOverdub() }.explains("DELETE: clears the overdub loop.", m)
             }
             sep
             group("FX ON", "What the effects apply to: the SONG from rekordbox, ROLLBOX's DRUMS, or both.") {
-                Chip("SONG", $m.fxSong); Chip("DRUMS", $m.fxDrums)
+                Chip("SONG", $m.fxSong).explains("SONG: the effects (pads 5 to 8) change the music coming from rekordbox.", m)
+                Chip("DRUMS", $m.fxDrums).explains("DRUMS: the effects also change ROLLBOX's drum rolls.", m)
             }
             sep
             group("ROLLS", "QUANTIZE: a roll waits for the next beat so it always starts in time. ONE ROLL: pressing a second roll pad takes over smoothly, with no doubled hits.") {
-                Chip("QUANTIZE", $m.snap); Chip("ONE ROLL", $m.oneRoll)
+                Chip("QUANTIZE", $m.snap).explains("QUANTIZE: a roll waits for the next beat before it starts, so it's always in time. Off = it starts the instant you hit the pad.", m)
+                Chip("ONE ROLL", $m.oneRoll).explains("ONE ROLL: pressing a second roll pad takes over from the first, smoothly and in time, with no doubled-up hits.", m)
             }
             sep
             group("TIMING", "NUDGE moves the rolls a hair earlier or later (2 ms) if they don't sit right on the kick. ÷2 and ×2 fix a BPM that reads half or double.") {
-                HStack(spacing: 6) { Pill("NUDGE −", height: 28) { m.timing = max(-40, m.timing - 2) }; Pill("NUDGE +", height: 28) { m.timing = min(40, m.timing + 2) } }
-                HStack(spacing: 6) { Pill("÷2", height: 28) { m.send(Event(kind: .scale, a: 0.5)) }; Pill("×2", height: 28) { m.send(Event(kind: .scale, a: 2)) }; if m.tapMode { Pill("AUTO", height: 28) { m.send(Event(kind: .auto)) } } }
+                HStack(spacing: 6) {
+                    Pill("NUDGE −", height: 28) { m.timing = max(-40, m.timing - 2) }.explains("NUDGE −: moves the rolls a hair earlier (2 ms). Use it if the drums land just after the kick.", m)
+                    Pill("NUDGE +", height: 28) { m.timing = min(40, m.timing + 2) }.explains("NUDGE +: moves the rolls a hair later (2 ms). Use it if the drums land just before the kick.", m)
+                }
+                HStack(spacing: 6) {
+                    Pill("÷2", height: 28) { m.send(Event(kind: .scale, a: 0.5)) }.explains("÷2: halves the BPM, if it's reading double (e.g. 248 instead of 124).", m)
+                    Pill("×2", height: 28) { m.send(Event(kind: .scale, a: 2)) }.explains("×2: doubles the BPM, if it's reading half (e.g. 62 instead of 124).", m)
+                    if m.tapMode { Pill("AUTO", height: 28) { m.send(Event(kind: .auto)) }.explains("AUTO: go back to finding the BPM by itself.", m) }
+                }
             }
             sep
             group("BEAT SPEED", "How fast the test beat plays. Click the number to type a BPM.") {
                 HStack(spacing: 2) {
-                    Pill("−", height: 28) { m.nudgeDemo(-1) }
+                    Pill("−", height: 28) { m.nudgeDemo(-1) }.explains("Slows the test beat down by 1 BPM.", m)
                     BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 14, width: 44) { m.setDemoBpm($0) }
-                    Pill("+", height: 28) { m.nudgeDemo(1) }
+                        .explains("Test beat speed. Click to type a BPM.", m)
+                    Pill("+", height: 28) { m.nudgeDemo(1) }.explains("Speeds the test beat up by 1 BPM.", m)
                 }
             }
             Spacer(minLength: 0)
@@ -1305,6 +1322,7 @@ struct LPD8Card: View {
             }
             HelpDot(help).scaleEffect(0.85)
         }
+        .contentShape(Rectangle()).explains(help, m)
     }
 }
 struct KnobsCard: View {
