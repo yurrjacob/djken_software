@@ -796,15 +796,12 @@ struct Pill: View {
 
 // MARK: - Play
 
+// Play: one slim bar on top (tempo, drum, test beat), then the pads and knobs. Everything else lives under More.
 struct PlayPage: View {
     @EnvironmentObject var m: Model
     var body: some View {
         VStack(spacing: 20) {
-            HStack(spacing: 20) {
-                TempoCard().frame(width: 390)
-                XPadCard()
-                ConnectionsCard().frame(width: 340)
-            }.frame(height: 214)
+            QuickBar().frame(height: 104)
             if m.controllerView { LPD8Card() } else {
                 HStack(spacing: 20) { PadsCard(); KnobsCard().frame(width: 390) }
             }
@@ -825,80 +822,118 @@ struct PlayPage: View {
     }
 }
 
-struct TempoCard: View {
+struct QuickBar: View {
+    @EnvironmentObject var m: Model
+    @State private var more = false
+    var body: some View {
+        HStack(spacing: 0) {
+            // tempo
+            HStack(spacing: 16) {
+                BpmField(text: m.bpmText, size: 40, width: 120) { m.setBpm($0) }
+                    .explains("The BPM. Click it to type the right one if it's wrong.", m)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Circle().fill(m.locked ? OK : Color.orange).frame(width: 7, height: 7)
+                        Text(m.stateText).font(.system(size: 11, weight: .semibold)).tracking(1.4).foregroundStyle(m.locked ? OK : DIM)
+                    }
+                    HStack(spacing: 5) { ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 2).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 16, height: 6) } }
+                }
+                Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
+            }.padding(.horizontal, 24)
+            sep
+            // drum sound
+            HStack(spacing: 8) {
+                ForEach(0..<4, id: \.self) { d in
+                    let sel = m.sound == d
+                    Button { m.tapSound(d) } label: {
+                        VStack(spacing: 5) {
+                            DrumGlyph(kind: d).frame(width: 24, height: 20)
+                            Text(SOUND_NAMES[d]).font(.system(size: 11, weight: .semibold)).lineLimit(1).fixedSize()
+                        }
+                        .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                        .frame(width: 66, height: 60)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(sel ? m.accent : CARD2))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(sel ? m.accent : LINE))
+                    }.buttonStyle(.plain)
+                    .explains("Plays the \(SOUND_NAMES[d].lowercased()) and makes it the sound the roll pads use. Key: \(m.keyLabel(300 + d)).", m)
+                }
+            }.padding(.horizontal, 24)
+            sep
+            // test beat
+            HStack(spacing: 8) {
+                Pill(m.demoOn ? "■  Stop" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 34) { m.toggleDemo() }
+                    .explains("Plays a beat on your Mac so you can try everything without rekordbox.", m)
+                Menu {
+                    ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
+                    Divider()
+                    Button("Practise with your own song…") { m.pickPractice() }
+                } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 96) }
+                .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 12).frame(height: 34)
+                .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+                .explains("Pick the test beat, or one of your own songs to practise over.", m)
+                Button { m.metro.toggle() } label: {
+                    Image(systemName: "metronome.fill").font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
+                        .frame(width: 34, height: 34).background(Circle().fill(m.metro ? m.accent : CARD2)).overlay(Circle().stroke(LINE))
+                }.buttonStyle(.plain)
+                .explains("Metronome: a click on every beat. With the FLX4 it plays only in your headphones.", m)
+            }.padding(.horizontal, 24)
+            Spacer(minLength: 0)
+            Pill("More", fill: more ? m.accent.opacity(0.35) : nil, height: 34) { more.toggle() }
+                .popover(isPresented: $more, arrowEdge: .bottom) { MorePanel().environmentObject(m) }
+                .explains("Extra RMX controls: Hold, Mute, Overdub, Bank B, Divide, Nudge and more.", m)
+                .padding(.trailing, 24)
+        }
+        .frame(maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 24).fill(CARD))
+        .overlay(RoundedRectangle(cornerRadius: 24).stroke(LINE))
+    }
+    var sep: some View { Rectangle().fill(LINE).frame(width: 1, height: 56) }
+}
+
+// everything you need now and then, out of the way
+struct MorePanel: View {
     @EnvironmentObject var m: Model
     var body: some View {
-        Card("TEMPO", help: "With Link on (Settings), ROLLBOX uses rekordbox's own beat grid, so rolls land exactly on the beats you see in rekordbox. Otherwise it listens to rekordbox and finds the BPM by itself. LOCKED means it is sure, and your rolls will land on the beat. If the number is wrong: click it and type the right BPM, TAP along to the beat, or press ÷2 or ×2. AUTO goes back to automatic.") {
-            HStack(alignment: .center, spacing: 18) {
-                BpmField(text: m.bpmText, size: 48, width: 140) { m.setBpm($0) }
-                    .explains("Click the BPM to type it in yourself (60 to 200). Press AUTO to go back to finding it automatically.", m)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Circle().fill(m.locked ? OK : Color.orange).frame(width: 8, height: 8)
-                        Text(m.stateText).font(.system(size: 12, weight: .semibold)).tracking(1.5).foregroundStyle(m.locked ? OK : DIM)
-                    }
-                    HStack(spacing: 8) {
-                        ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 3).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 22, height: 8) }
-                    }
-                    HStack(spacing: 6) {
-                        Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
-                        Pill("÷2", height: 30) { m.send(Event(kind: .scale, a: 0.5)) }.explains("Halves the BPM, if it reads double.", m)
-                        Pill("×2", height: 30) { m.send(Event(kind: .scale, a: 2)) }.explains("Doubles the BPM, if it reads half.", m)
-                        if m.tapMode { Pill("AUTO", height: 30) { m.send(Event(kind: .auto)) }.explains("Go back to finding the BPM by itself.", m) }
-                    }
-                    HStack(spacing: 6) {
-                        Pill("NUDGE −", height: 30) { m.timing = max(-40, m.timing - 2) }.explains("Nudge: moves the rolls a hair earlier (2 ms) if they land just after the kick.", m)
-                        Pill("NUDGE +", height: 30) { m.timing = min(40, m.timing + 2) }.explains("Nudge: moves the rolls a hair later (2 ms) if they land just before the kick.", m)
-                        Text(m.timing == 0 ? "" : String(format: "%+.0f ms", m.timing)).font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundStyle(DIM)
-                            .onTapGesture(count: 2) { m.timing = 0 }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 18) {
+            group("DRUMS (X-PAD)") {
+                Chip("HOLD", $m.xHold).explains("HOLD: a roll keeps going after you let go.", m)
+                Chip("MUTE", $m.xMute).explains("MUTE: silences the drums.", m)
+                Chip("BANK B", $m.bankB).explains("BANK B: a second, harder drum kit.", m)
+                Chip("DIVIDE", $m.divide).explains("DIVIDE: a held roll doubles in speed every bar.", m)
             }
+            group("LOOP YOUR DRUMS") {
+                Chip("OVERDUB", $m.overdub).explains("OVERDUB: drums you tap get recorded into a 1-bar loop.", m)
+                Pill("DELETE", height: 28) { m.deleteOverdub() }
+            }
+            group("EFFECTS APPLY TO") { Chip("SONG", $m.fxSong); Chip("DRUMS", $m.fxDrums) }
+            group("ROLLS") {
+                Toggle("Quantize", isOn: $m.snap).toggleStyle(.switch).controlSize(.small)
+                Toggle("One roll at a time", isOn: $m.oneRoll).toggleStyle(.switch).controlSize(.small)
+            }
+            group("TIMING") {
+                Pill("NUDGE −", height: 28) { m.timing = max(-40, m.timing - 2) }
+                Pill("NUDGE +", height: 28) { m.timing = min(40, m.timing + 2) }
+                Pill("BPM ÷2", height: 28) { m.send(Event(kind: .scale, a: 0.5)) }
+                Pill("BPM ×2", height: 28) { m.send(Event(kind: .scale, a: 2)) }
+                if m.tapMode { Pill("AUTO BPM", height: 28) { m.send(Event(kind: .auto)) } }
+            }
+            group("TEST BEAT SPEED") {
+                Pill("−", height: 28) { m.nudgeDemo(-1) }
+                BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 15, width: 50) { m.setDemoBpm($0) }
+                Pill("+", height: 28) { m.nudgeDemo(1) }
+            }
+        }
+        .font(.system(size: 13)).padding(24).frame(width: 440, alignment: .leading)
+    }
+    func group<V: View>(_ title: String, @ViewBuilder _ v: () -> V) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 10, weight: .bold)).tracking(1.4).foregroundStyle(.secondary)
+            HStack(spacing: 6) { v() }
         }
     }
 }
 
-struct XPadCard: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-        Card("X-PAD", help: "Like the X-PAD on the RMX. Tap a drum to play it once; it also becomes the sound the roll pads use. HOLD keeps a roll going after you let go. MUTE silences the drums. OVERDUB records what you tap into a 1-bar loop, DELETE clears it. BANK B swaps to a second drum kit. DIVIDE makes a roll get faster every bar. FX ON picks what the effects apply to: the song, the drums, or both.") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    ForEach(0..<4, id: \.self) { s in
-                        let sel = m.sound == s
-                        Button { m.tapSound(s) } label: {
-                            HStack(spacing: 6) {
-                                DrumGlyph(kind: s).frame(width: 22, height: 18)
-                                Text(SOUND_NAMES[s]).font(.system(size: 13, weight: .semibold)).lineLimit(1).fixedSize()
-                                if m.keyLabel(300 + s) != "Not set" { Text(m.keyLabel(300 + s)).font(.system(size: 10, weight: .bold, design: .monospaced)).opacity(0.6) }
-                            }
-                            .foregroundStyle(sel ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
-                            .frame(maxWidth: .infinity).frame(height: 46)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(sel ? m.accent : CARD2))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(sel ? m.accent : LINE))
-                        }.buttonStyle(.plain)
-                        .explains("Plays the \(SOUND_NAMES[s].lowercased()) and makes it the roll sound. Shortcut: \(m.keyLabel(300 + s)).", m)
-                    }
-                }
-                HStack(spacing: 6) {
-                    Chip("HOLD", $m.xHold).explains("HOLD: a roll keeps going after you let go of the pad. Press again (or pull the Release lever) to stop it.", m)
-                    Chip("MUTE", $m.xMute).explains("MUTE: silences the drums, so you can drop them out and back in.", m)
-                    Chip("BANK B", $m.bankB).explains("BANK B: swaps to a second drum kit (harder, more electronic).", m)
-                    Chip("DIVIDE", $m.divide).explains("DIVIDE ROLL: a held roll doubles in speed every bar, like a snare build.", m)
-                }
-                HStack(spacing: 6) {
-                    Chip("OVERDUB", $m.overdub).explains("OVERDUB: drums you tap are recorded into a 1-bar loop that keeps playing.", m)
-                    Pill("DELETE", height: 28) { m.deleteOverdub() }.explains("DELETE: clears the overdub loop.", m)
-                    Text("FX ON").font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(FAINT).padding(.leading, 6)
-                    Chip("SONG", $m.fxSong).explains("FX source: effects apply to the song from rekordbox.", m)
-                    Chip("DRUMS", $m.fxDrums).explains("FX source: effects apply to ROLLBOX's drums too.", m)
-                }
-            }
-        }
-    }
-}
-// a small on/off button
-// roll pads: one tick per hit in a beat, so 1/16 looks busier than 1/4
 struct RollGlyph: View {
     let fx: FX
     var body: some View {
@@ -948,82 +983,17 @@ struct Chip: View {
     }
 }
 
-struct ConnectionsCard: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-        let lpd = m.midiDevices.first { Device.of($0) == .lpd }
-        Card("CONNECTIONS", help: "Green means it's working. Without rekordbox the pads still play through your Mac's speakers, at 120 BPM or whatever BPM you type in. No controller? Click the pads or use the keyboard. Test beat plays a built-in loop so you can try the effects too.") {
-            VStack(alignment: .leading, spacing: 10) {
-                Status(ok: !m.midiDevices.isEmpty, text: lpd != nil ? "LPD8 connected" : m.midiDevices.first ?? "No controller (mouse and keys work)")
-                HStack(spacing: 8) {
-                    Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : m.audioText)
-                    if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link).font(.system(size: 13)) }
-                }
-                HStack(spacing: 6) {
-                    Pill(m.demoOn ? "■  Stop" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
-                        .explains("Plays a built-in beat through your Mac's speakers so you can try every pad and knob without rekordbox.", m)
-                    Menu {
-                        ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
-                        Divider()
-                        Button("Practise with your own song…") { m.pickPractice() }
-                    } label: { Text(m.practiceName ?? m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)).lineLimit(1).frame(maxWidth: 110) }
-                    .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
-                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                    .explains("Pick the test beat (House, Tech House, Hip-Hop, EDM), or one of your own songs to practise over. Type your song's BPM into the box next to it.", m)
-                    HStack(spacing: 0) {
-                        Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
-                        BpmField(text: String(format: m.demoBpm.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", m.demoBpm), size: 13, width: 40) { m.setDemoBpm($0) }
-                        Button { m.nudgeDemo(1) } label: { Text("+").frame(width: 28, height: 32) }.buttonStyle(.plain)
-                    }
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
-                    .explains("Speeds the test beat up or slows it down, like a pitch fader. Click the number to type a BPM. Watch ROLLBOX re-lock to it.", m)
-                }
-                HStack(spacing: 8) {
-                    Button { m.metro.toggle() } label: {
-                        HStack(spacing: 6) { Image(systemName: "metronome.fill"); Text(m.metro ? "Metronome on" : "Metronome") }
-                            .font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
-                            .foregroundStyle(m.metro ? (Color(hex: m.accentHex).isLight ? Color.black : Color.white) : DIM)
-                            .padding(.horizontal, 14).frame(height: 30).background(Capsule().fill(m.metro ? m.accent : CARD2)).overlay(Capsule().stroke(LINE))
-                    }.buttonStyle(.plain)
-                    .explains("Metronome: a woodblock click on every beat (higher on beat 1), over the test beat or your track. With the FLX4 it plays only in your headphones.", m)
-                    if m.metro { Slider(value: $m.metroVol, in: 0.05...1).controlSize(.small).frame(width: 110).explains("Metronome volume.", m) }
-                }
-            }
-        }
-    }
-}
-
 struct PadsCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
         Card("PADS", help: "Pads match the LPD8: 5 to 8 on top, 1 to 4 below. Pads 5, 6 and 7 switch an RMX section on and off (tap again to stop). Pad 8 is the Release lever: hold it to release, and it switches the other sections off. Pads 1 to 4 roll while you hold them. Click ⌄ to pick which effect a pad uses.") {
             VStack(alignment: .leading, spacing: 12) {
-                RowLabel("RMX SECTIONS", "5 to 7: tap on, tap off · 8: hold to release")
+                RowLabel("EFFECTS", "tap on, tap off · pad 8: hold")
                 HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
-                HStack {
-                    RowLabel("DRUM ROLLS", "hold to play")
-                    Spacer()
-                    RollToggles()
-                }.padding(.top, 10)
+                RowLabel("DRUM ROLLS", "hold to play").padding(.top, 10)
                 HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
             }
         }
-    }
-}
-struct RollToggles: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-                HStack {
-                    Toggle(isOn: $m.snap) { Text("Quantize").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
-                        .toggleStyle(.switch).controlSize(.small)
-                        .explains("Snap to beat ON: a roll waits for the next beat before it starts, so it is always in time. OFF: it starts the instant you hit the pad.", m)
-                    HelpDot("Snap to beat ON: when you hit a roll pad, the roll waits for the next beat, so it always starts in time (like the RMX-1000). OFF: it starts the moment you hit the pad.")
-                    Toggle(isOn: $m.oneRoll) { Text("One roll at a time").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }
-                        .toggleStyle(.switch).controlSize(.small).padding(.leading, 10)
-                        .explains("One roll at a time ON: hitting another roll pad while one is playing switches speed smoothly, in time, with no doubled-up hits. Let go and it goes back to the pad you are still holding.", m)
-                    HelpDot("ON: pressing a second roll pad takes over from the first one right where it is, in time, with no overlapping drum hits. Let go of it and the first roll carries on. OFF: each pad press starts its roll fresh.")
-                }
     }
 }
 struct RowLabel: View {
@@ -1091,22 +1061,18 @@ struct PadView: View {
 // Settings › Play screen › LPD8 model: a clean drawing of the controller with every pad and knob labelled
 struct LPD8Card: View {
     @EnvironmentObject var m: Model
-    let progAlt = ["Kick", "Snare", "Clap", "Hi-Hat"].map { "PROG CHNG: \($0)" } + Array(repeating: "PROG CHNG: next effect", count: 3) + ["PROG CHNG: next type"]
     var body: some View {
         HStack(alignment: .top, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("LPD8").font(.system(size: 22, weight: .heavy)).tracking(2).foregroundStyle(.white)
                 Text("ROLLBOX map").font(.system(size: 10, weight: .semibold)).tracking(1.5).foregroundStyle(FAINT).padding(.bottom, 12)
-                side("PROGRAM", "Leave on program 1", false)
-                side("NOTE", "Normal: play the pads", true)
-                side("PROG CHNG", "2nd layer: grey text on pads", false)
-                side("CC", "Not used", false)
+                side("NOTE", "Keep this lit", true)
+                side("PROG CHNG", "Pads 1-4: pick drum", false)
                 Spacer()
-                RollTogglesStacked()
             }.frame(width: 150)
             VStack(spacing: 14) {
-                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0, alt: progAlt[$0], height: 176) } }
-                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0, alt: progAlt[$0], height: 176) } }
+                HStack(spacing: 14) { ForEach(4..<8, id: \.self) { PadView(i: $0, height: 190) } }
+                HStack(spacing: 14) { ForEach(0..<4, id: \.self) { PadView(i: $0, height: 190) } }
             }
             VStack(spacing: 4) {
                 Text("SCENE FX · PITCH").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(FAINT)
@@ -1132,18 +1098,6 @@ struct LPD8Card: View {
         }
     }
 }
-struct RollTogglesStacked: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $m.snap) { Text("Quantize").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }.toggleStyle(.switch).controlSize(.small)
-                .explains("Quantize ON: a roll waits for the next beat before it starts, so it is always in time.", m)
-            Toggle(isOn: $m.oneRoll) { Text("One roll").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.8)) }.toggleStyle(.switch).controlSize(.small)
-                .explains("One roll at a time: a second roll pad takes over smoothly, with no doubled-up hits.", m)
-        }
-    }
-}
-
 struct KnobsCard: View {
     @EnvironmentObject var m: Model
     var body: some View {
@@ -1195,6 +1149,9 @@ struct HintBar: View {
                 .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
             Spacer()
             if !m.recNote.isEmpty { Text(m.recNote).foregroundStyle(DIM) }
+            Status(ok: !m.midiDevices.isEmpty, text: m.midiDevices.contains { Device.of($0) == .lpd } ? "LPD8" : m.midiDevices.isEmpty ? "No controller" : "Controller")
+            Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : "rekordbox")
+            if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link) }
         }
         .font(.system(size: 13))
         .padding(.horizontal, 20).frame(height: 44)
