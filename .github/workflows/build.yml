@@ -16,6 +16,12 @@ jobs:
           mkdir -p $APP/Contents/MacOS
           cp .build/apple/Products/Release/ROLLBOX $APP/Contents/MacOS/
           cp Info.plist $APP/Contents/
+          mkdir -p AppIcon.iconset $APP/Contents/Resources
+          for z in 16 32 128 256 512; do
+            sips -z $z $z icon/icon-1024.png --out AppIcon.iconset/icon_${z}x${z}.png >/dev/null
+            sips -z $((z*2)) $((z*2)) icon/icon-1024.png --out AppIcon.iconset/icon_${z}x${z}@2x.png >/dev/null
+          done
+          iconutil -c icns AppIcon.iconset -o $APP/Contents/Resources/AppIcon.icns
           codesign --force --deep -s - $APP
           ditto -c -k --keepParent $APP ROLLBOX.zip
       - uses: actions/upload-artifact@v4
