@@ -95,6 +95,11 @@ enum SelfTest {
         let br = after([(.r8, true), (.buildup, true), (.buildup, false)])
         expect(br.rolling && br.rollDiv == 0.5, "after the build-up, the held 1/8 pad rolls at 1/8 again")
         expect(!after([(.r4, true), (.r8, true), (.r4, false), (.r8, false)]).rolling, "letting go of every roll pad stops the roll")
+        // switching rolls while a hit is sounding must not cut it off (that cut was the hiccup)
+        for seq in [[(FX.r4, true), (.r16, true)], [(FX.r8, true), (.r32, true)], [(FX.r4, true), (.r16, true), (.r16, false)]] {
+            let e = after(seq)
+            expect(!e.voices.contains { $0.live && $0.fading }, "switching \(seq.map { $0.0.name }.joined(separator: " then ")) lets the sounding hit ring out")
+        }
         // Link: two clocks on one Mac must find each other and share tempo and beat (like rekordbox and ROLLBOX)
         let la = LinkClock(), lb = LinkClock(); la.enable(true); lb.enable(true)
         var waited = 0.0

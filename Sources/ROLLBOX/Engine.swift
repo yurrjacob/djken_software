@@ -407,13 +407,12 @@ final class Engine {
         }
         rollDiv = d; rolling = true
     }
-    // change speed mid-roll: keep the grid, cut the old hits' tails so nothing stacks up
+    // change speed mid-roll: keep the grid. The hit that is already sounding rings out naturally (cutting it is a hiccup).
     private func switchRoll(_ d: Double) {
         guard d != rollDiv else { return }
-        let bp = beatAt(n), faster = d < rollDiv
+        let bp = beatAt(n)
         rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
         if rollNext - lastHitBeat < 0.5 * d { rollNext += d } // never right on top of the last hit
-        if faster { for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true } } // only cut tails when hits get closer together
     }
     private var lastStutter: FX = .stut4
     private func startStutter(_ fx: FX) {
