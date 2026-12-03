@@ -331,7 +331,7 @@ final class Engine {
     // RMX ISOLATE FX: low/mid/high bands, each -1 (left) ... +1 (right)
     enum IsoMode: Int { case isolator, cutAdd, transRoll, gateDrive }
     var isoOn = false, isoMode = IsoMode.isolator, iso: [Float] = [0, 0, 0]
-    private var xLoL: Float = 0, xLoR: Float = 0, xHiL: Float = 0, xHiR: Float = 0
+    private var xo = [Biquad](repeating: Biquad(), count: 8) // Isolate crossover, 24 dB/oct at 250 Hz and 3 kHz: lp,lp,hp,hp @250 then lp,lp,hp,hp @3k
     private var isoG: [Float] = [1, 1, 1], isoEnv: [Float] = [0, 0, 0]
     private var isoDL: [DelayLine] = []
     private var sceneHp = Biquad(), sceneLp = Biquad(), sceneHpOn = false, sceneLpOn = false
@@ -383,6 +383,7 @@ final class Engine {
         drums = (0..<4).map { synthDrum($0, sr: Float(sampleRate)) } + [synthFX(4, sr: Float(sampleRate)), synthFX(5, sr: Float(sampleRate))] + Array(repeating: [Float](repeating: 0, count: 2), count: 4) + (0..<4).map { synthDrumB($0, sr: Float(sampleRate)) } // 10-13 bank B
         tape = DelayLine(Int(8 * sampleRate)); outEcho = Echo(.lpf, sr: Float(sampleRate))
         isoDL = (0..<3).map { _ in DelayLine(Int(sampleRate)) }
+        for i in 0..<8 { xo[i].set(i % 4 < 2 ? .lp : .hp, i < 4 ? 250 : 3000, 0.7071, sr) }
         hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
         delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
         rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr); revUp = FDN(sr: sr); revDn = FDN(sr: sr)
@@ -667,7 +668,6 @@ final class Engine {
         let hpCut = 20 * pow(2, 7 * k[4] * hpf.send), lpCut = 20000 * pow(2, -6 * k[4] * lpf.send)
         sceneHpOn = hpCut > 25; sceneLpOn = lpCut < 19000
         if sceneHpOn { sceneHp.set(.hp, hpCut, 0.8, sr) }; if sceneLpOn { sceneLp.set(.lp, lpCut, 0.8, sr) }
-        let kXlo = 1 - exp(-TAU * 250 / sr), kXhi = 1 - exp(-TAU * 3000 / sr)
         let wood = clickDecayWood
         if eoOn { eoT += blk; if eoT > fspb { outEcho.on = false } } // catch one beat, then let it ring
         if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
@@ -746,12 +746,12 @@ final class Engine {
             if riser > 0 { l = riserHp.L(l); r = riserHp.R(r) }
             // ISOLATE FX: split into low / mid / high and treat each band by its knob
             if isoOn && (iso[0] != 0 || iso[1] != 0 || iso[2] != 0) {
-                xLoL += kXlo * (l - xLoL); xLoR += kXlo * (r - xLoR); xHiL += kXhi * (l - xHiL); xHiR += kXhi * (r - xHiR)
-                let bands: [(Float, Float)] = [(xLoL, xLoR), (xHiL - xLoL, xHiR - xLoR), (l - xHiL, r - xHiR)]
+                let loL = xo[1].L(xo[0].L(l)), loR = xo[1].R(xo[0].R(r)), upL = xo[3].L(xo[2].L(l)), upR = xo[3].R(xo[2].R(r))
+                let bands: [(Float, Float)] = [(loL, loR), (xo[5].L(xo[4].L(upL)), xo[5].R(xo[4].R(upR))), (xo[7].L(xo[6].L(upL)), xo[7].R(xo[6].R(upR)))]
                 var ol: Float = 0, orr: Float = 0
                 for b in 0..<3 { let (bl, br) = isoBand(b, bands[b].0, bands[b].1, bp); ol += bl; orr += br }
                 l = ol; r = orr
-            } else { xLoL = l; xLoR = r; xHiL = l; xHiR = r }
+            }
             // Scene FX HPF / LPF Echo sweeps
             if sceneHpOn { l = sceneHp.L(l); r = sceneHp.R(r) }
             if sceneLpOn { l = sceneLp.L(l); r = sceneLp.R(r) }
