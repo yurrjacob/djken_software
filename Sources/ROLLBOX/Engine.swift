@@ -549,7 +549,7 @@ final class Engine {
         let spb = self.spb
         let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.65 // at most 0.85 kept per repeat: even full feedback dies out within about 10 seconds
         let wet = k[4] * 1.2, size = 0.5 + k[5] * 1.5, rt = 0.8 + k[5] * 7
-        rev.config(size, rt); shim.config(size * 1.2, rt * 1.6); revDn.config(size * 1.2, rt * 1.5)
+        rev.config(size, rt); shim.config(size * 1.2, rt); revDn.config(size * 1.2, rt * 1.5)
         if revUp.on { revUpT = min(1, revUpT + Float(frames) / (4 * Float(spb))) }
         revUp.config(0.6 + revUpT * 1.4, 1 + revUpT * 8)
         let f = k[6]
@@ -624,7 +624,7 @@ final class Engine {
             delay.step(l, r, dDelay, 0.5); spiral.step(l, r, dSpiral, 0.82)
             dub.step(l, r, dDub * (1 + 0.002 * sin(lfoStep * Float(n.truncatingRemainder(dividingBy: Double(sr) / 0.3)))), 0.72)
             rev.step(l, r, 0)
-            let sh = oct.step(shimFb) * 0.45; shim.step(l, r, sh); shimFb = (shim.ol + shim.or) * 0.5
+            let sh = oct.step(shimFb) * 0.3; shim.step(l, r, sh); shimFb = (shim.ol + shim.or) * 0.5
             yl += (delay.ol + spiral.ol + dub.ol + rev.ol + shim.ol) * wet
             yr += (delay.or + spiral.or + dub.or + rev.or + shim.or) * wet
             // drum rolls
