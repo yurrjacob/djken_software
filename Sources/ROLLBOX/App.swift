@@ -1029,7 +1029,7 @@ struct QuickBar: View {
                         Text(m.stateText).font(.system(size: 11, weight: .semibold)).tracking(1.4).foregroundStyle(m.locked ? OK : DIM)
                     }
                     HStack(spacing: 5) { ForEach(0..<4, id: \.self) { i in RoundedRectangle(cornerRadius: 2).fill(i == m.beat ? m.accent : Color.white.opacity(0.12)).frame(width: 16, height: 6) } }
-                }
+                }.fixedSize()
                 Pill("TAP", height: 30) { m.tap() }.explains("Tap along to the beat 4 times to set the BPM by hand.", m)
             }.padding(.horizontal, 24)
             sep
