@@ -7,19 +7,25 @@ final class DemoPlayer {
     private let av = AVAudioEngine()
     private var node: AVAudioSourceNode?
     private(set) var engine: Engine?
-    private var loop: [Float] = [], pos = 0
+    private var loop: [Float] = [], pos = 0.0
+    var rate = 1.0 // playback speed, like a pitch fader (written by the UI, read by the audio thread)
     private let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private let outL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
     private let outR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
 
-    func start() throws -> Engine {
+    func start(_ style: BeatStyle) throws -> Engine {
         let sr = av.outputNode.outputFormat(forBus: 0).sampleRate > 0 ? av.outputNode.outputFormat(forBus: 0).sampleRate : 48000
         let eng = Engine(sampleRate: sr); engine = eng
-        loop = DemoPlayer.makeLoop(sr: sr); pos = 0
+        loop = DemoPlayer.makeLoop(style, sr: sr); pos = 0
         let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
         let n = AVAudioSourceNode(format: fmt) { [unowned self] _, _, count, abl in
             let frames = min(8192, Int(count)), bufs = UnsafeMutableAudioBufferListPointer(abl)
-            for i in 0..<frames { self.inBuf[i] = self.loop[self.pos]; self.pos += 1; if self.pos == self.loop.count { self.pos = 0 } }
+            let L = self.loop.count, rt = self.rate
+            for i in 0..<frames {
+                let p = Int(self.pos), f = Float(self.pos - Double(p)), q = p + 1 == L ? 0 : p + 1
+                self.inBuf[i] = self.loop[p] + (self.loop[q] - self.loop[p]) * f
+                self.pos += rt; if self.pos >= Double(L) { self.pos -= Double(L) }
+            }
             eng.process(inL: self.inBuf, inR: self.inBuf, outL: self.outL, outR: self.outR, frames: frames)
             if bufs.count >= 2, let l = bufs[0].mData?.assumingMemoryBound(to: Float.self), let r = bufs[1].mData?.assumingMemoryBound(to: Float.self) {
                 for i in 0..<frames { l[i] = self.outL[i]; r[i] = self.outR[i] }
@@ -32,26 +38,48 @@ final class DemoPlayer {
     }
     func stop() { av.stop(); if let n = node { av.detach(n) }; node = nil; engine = nil }
 
-    // 4 bars: kick on every beat, clap on 2 and 4, hats on the off-beats, a rolling bassline
-    static func makeLoop(sr: Double) -> [Float] {
-        let bpm = 124.0, beat = sr * 60 / bpm, n = Int(beat * 16)
+    // built-in loops, 4 bars each, all made from the engine's own synth drums
+    static func makeLoop(_ style: BeatStyle, sr: Double) -> [Float] {
+        let beat = sr * 60 / style.bpm, n = Int(beat * 16)
         var x = [Float](repeating: 0, count: n)
-        let kick = synthDrum(0, sr: Float(sr)), clap = synthDrum(2, sr: Float(sr)), hat = synthDrum(3, sr: Float(sr))
-        func add(_ s: [Float], at b: Double, _ g: Float) { let o = Int(b * beat); for i in 0..<s.count where o + i < n { x[o + i] += s[i] * g } }
-        for b in 0..<16 {
-            add(kick, at: Double(b), 0.75)
-            if b % 2 == 1 { add(clap, at: Double(b), 0.35) }
-            add(hat, at: Double(b) + 0.5, 0.25)
+        let kick = synthDrum(0, sr: Float(sr)), snare = synthDrum(1, sr: Float(sr)), clap = synthDrum(2, sr: Float(sr)), hat = synthDrum(3, sr: Float(sr))
+        func add(_ s: [Float], _ b: Double, _ g: Float) { let o = Int(b * beat); for i in 0..<s.count where o + i < n { x[o + i] += s[i] * g } }
+        // bass: one note per 16th step (0 = rest), as a filtered saw with a short pluck
+        func bass(_ steps: [Double], _ decay: Double, _ bright: Float) {
+            var lp: Float = 0, ph = 0.0
+            for i in 0..<n {
+                let b = Double(i) / beat, st = Int(b * 4) % steps.count, inStep = b * 4 - (b * 4).rounded(.down), f = steps[st]
+                ph += f / sr; let saw = Float(2 * (ph - ph.rounded(.down)) - 1)
+                lp += bright * (saw * Float(f > 0 ? exp(-inStep * decay) : 0) - lp); x[i] += lp * 0.55
+            }
         }
-        let notes: [Double] = [55, 55, 65.41, 49, 55, 55, 73.42, 65.41]
-        var lp: Float = 0, ph = 0.0
-        for i in 0..<n {
-            let b = Double(i) / beat, step = Int(b * 2) % 16, inStep = b * 2 - (b * 2).rounded(.down)
-            let f = notes[step % notes.count] * (step % 2 == 1 ? 1 : 0)
-            ph += f / sr; let saw = Float(2 * (ph - ph.rounded(.down)) - 1)
-            let env = Float(f > 0 ? exp(-inStep * 3) : 0)
-            lp += 0.08 * (saw * env - lp); x[i] += lp * 0.5
+        let A = 55.0, C = 65.41, D = 73.42, G = 49.0, E = 41.2, F = 43.65
+        switch style {
+        case .house:
+            for b in 0..<16 { add(kick, Double(b), 0.75); if b % 2 == 1 { add(clap, Double(b), 0.35) }; add(hat, Double(b) + 0.5, 0.25) }
+            bass([0, 0, A, 0, 0, 0, A, 0, 0, 0, C, 0, 0, 0, G, 0], 3, 0.08)
+        case .techHouse:
+            for b in 0..<16 { add(kick, Double(b), 0.8); if b % 2 == 1 { add(clap, Double(b), 0.3) }; add(hat, Double(b) + 0.5, 0.3) }
+            for s16 in 0..<64 where s16 % 4 != 2 { add(hat, Double(s16) / 4, 0.08) }
+            bass([0, A, A, 0, 0, A, 0, A, 0, A, A, 0, 0, C, 0, A], 6, 0.12)
+        case .hipHop:
+            for bar in 0..<4 {
+                let o = Double(bar * 4)
+                for k in [0, 1.75, 2.5] { add(kick, o + k, 0.8) }
+                add(snare, o + 1, 0.55); add(snare, o + 3, 0.55)
+                for h in 0..<8 { add(hat, o + Double(h) / 2 + (h % 2 == 1 ? 0.08 : 0), h % 2 == 0 ? 0.22 : 0.12) } // a little swing
+            }
+            bass([E, E, E, E, E, E, E, 0, 0, 0, G, G, G, 0, 0, 0], 0.6, 0.05)
+        case .edm:
+            for b in 0..<16 { add(kick, Double(b), 0.85); if b % 2 == 1 { add(clap, Double(b), 0.45) }; add(hat, Double(b) + 0.5, 0.3) }
+            bass([0, 0, F, 0, 0, 0, F, 0, 0, 0, D, 0, 0, 0, C, 0].map { $0 * 2 }, 4, 0.2)
         }
-        return x
+        let pk = x.map { abs($0) }.max() ?? 1
+        return x.map { $0 * 0.8 / pk }
     }
+}
+
+enum BeatStyle: String, CaseIterable {
+    case house = "House", techHouse = "Tech House", hipHop = "Hip-Hop", edm = "EDM"
+    var bpm: Double { switch self { case .house: return 124; case .techHouse: return 126; case .hipHop: return 92; case .edm: return 128 } }
 }
