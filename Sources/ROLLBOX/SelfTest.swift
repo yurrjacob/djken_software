@@ -83,16 +83,20 @@ enum SelfTest {
             e.post(Event(kind: .knob, id: 3, a: 1)); e.post(Event(kind: .knob, id: 5, a: 1)); e.post(Event(kind: .knob, id: 4, a: 1))
             e.post(Event(kind: .padOn, id: fx.rawValue))
             var tail: Float = 0
+            let names = ["hpf", "lpf", "crush", "bpf", "delay", "spiral", "spiralDn", "dub", "outEcho", "rev", "shim", "revUp", "revDn", "dry", "voices"]
+            var partMax = [Float](repeating: 0, count: names.count)
             for blk in 0..<(15 * 44100 / 512) {
                 if blk == 44100 / 512 { e.post(Event(kind: .padOff, id: fx.rawValue)) }
                 let pos = blk * 512
                 if pos + 512 <= x.count { x.withUnsafeBufferPointer { p in e.process(inL: p.baseAddress! + pos, inR: p.baseAddress! + pos, outL: oL, outR: oR, frames: 512) } }
                 else { e.process(inL: nil, inR: nil, outL: oL, outR: oR, frames: 512) }
-                if blk > 14 * 44100 / 512 { for i in 0..<512 { tail = max(tail, abs(oL[i])) } }
+                if blk > 14 * 44100 / 512 {
+                    for i in 0..<512 { tail = max(tail, abs(oL[i])) }
+                    let v: [Float] = [e.hpf.ol, e.lpf.ol, e.crush.ol, e.bpf.ol, e.delay.ol, e.spiral.ol, e.spiralDn.ol, e.dub.ol, e.outEcho.ol, e.rev.ol, e.shim.ol, e.revUp.ol, e.revDn.ol, e.dryG, Float(e.voices.filter { $0.live }.count)]
+                    for k in 0..<v.count { partMax[k] = max(partMax[k], abs(v[k])) }
+                }
             }
-            let parts: [(String, Float)] = [("hpf", e.hpf.ol), ("lpf", e.lpf.ol), ("crush", e.crush.ol), ("bpf", e.bpf.ol), ("delay", e.delay.ol), ("spiral", e.spiral.ol),
-                ("spiralDn", e.spiralDn.ol), ("dub", e.dub.ol), ("outEcho", e.outEcho.ol), ("rev", e.rev.ol), ("shim", e.shim.ol), ("revUp", e.revUp.ol), ("revDn", e.revDn.ol)]
-            let loud = parts.filter { abs($0.1) > 0.0005 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+            let loud = zip(names, partMax).filter { $0.1 > 0.0002 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
             expect(tail < 0.001, "\(fx.name) fades away after you let go (level after 13 s: \(tail)) \(loud)")
         }
         // press/release order checks: run events through a live engine and look at its state
