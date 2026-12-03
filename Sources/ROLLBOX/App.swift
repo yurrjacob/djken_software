@@ -1091,7 +1091,7 @@ struct PadView: View {
 // Settings › Play screen › LPD8 model: a clean drawing of the controller with every pad and knob labelled
 struct LPD8Card: View {
     @EnvironmentObject var m: Model
-    let progAlt = ["Kick", "Snare", "Clap", "Hi-Hat"].map { "PROG CHNG: play \($0)" } + ["PROG CHNG: next Build Up", "PROG CHNG: next Break Down", "PROG CHNG: next Isolate mode", "PROG CHNG: next Release"]
+    let progAlt = ["Kick", "Snare", "Clap", "Hi-Hat"].map { "PROG CHNG: \($0)" } + Array(repeating: "PROG CHNG: next effect", count: 3) + ["PROG CHNG: next type"]
     var body: some View {
         HStack(alignment: .top, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
