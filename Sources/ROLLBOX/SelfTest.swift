@@ -62,6 +62,20 @@ enum SelfTest {
                                                                  (14.0, Event(kind: .padOff, id: r2)), (14.6, Event(kind: .padOff, id: r4)), (16.0, Event(kind: .padOff, id: r8))])
         let later = g.hits.filter { $0 > 13.3 && $0 < 15.9 }, gapsG = zip(later.dropFirst(), later).map { $0 - $1 }
         expect(gapsG.allSatisfy { abs($0 - beat / 2) < 0.01 }, "letting go of the pads underneath keeps the 1/8 roll steady (gaps \(gapsG.map { Int($0 * 1000) }) ms)")
+        // a tempo correction mid-roll (grid off by 0.1 beat) must glide, not jump: every 1/8 gap within 6%
+        let (h, _) = render(20, 124, 124, changeAt: 99, events: [(10.0, Event(kind: .padOn, id: r8)), (14.0, Event(kind: .grid, a: 14.0 * 44100 + 0.1 * 44100 * 60 / 124, b: 124)), (18, Event(kind: .padOff, id: r8))])
+        let gh = zip(h.hits.dropFirst(), h.hits).map { $0 - $1 }.filter { _ in true }
+        expect(gh.allSatisfy { abs($0 / (beat / 2) - 1) < 0.06 }, "a tempo correction mid-roll glides with no stutter (gaps \(Int(gh.min()! * 1000))-\(Int(gh.max()! * 1000)) ms)")
+        // fast rolls pressed just after a beat: no two hits closer than half a step
+        for (fx, d) in [(FX.r16, 0.25), (FX.r32, 0.125)] {
+            var worst = 9.0
+            for late in stride(from: 0.0, through: 0.2, by: 0.02) {
+                let t = 0.137 + (24 + late) * beat
+                let (q, _) = render(16, 124, 124, changeAt: 99, events: [(t, Event(kind: .padOn, id: fx.rawValue)), (t + 1.5, Event(kind: .padOff, id: fx.rawValue))])
+                worst = min(worst, zip(q.hits.dropFirst(), q.hits).map { $0 - $1 }.min() ?? 9)
+            }
+            expect(worst > 0.45 * d * beat, "\(fx.name) never double-hits when pressed just after a beat (closest gap \(Int(worst * 1000)) ms)")
+        }
         // press/release order checks: run events through a live engine and look at its state
         func after(_ evs: [(FX, Bool)]) -> Engine {
             let e = Engine(sampleRate: 44100), oL = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR = UnsafeMutablePointer<Float>.allocate(capacity: 512)
@@ -89,6 +103,17 @@ enum SelfTest {
         let ba = la.now(ahead: 0), bb = lb.now(ahead: 0)
         expect(la.peers > 0 && abs(bb.bpm - 131.5) < 0.01 && abs(ba.beat - bb.beat) < 0.02,
                "Link: two apps on one Mac share tempo and beat (peers \(la.peers), bpm \(bb.bpm), beat gap \(abs(ba.beat - bb.beat)))")
+        // Link-locked roll, fed the real time each block, keeps exact spacing
+        let eL = Engine(sampleRate: 44100); eL.linkClock = lb; eL.post(Event(kind: .link, a: 1))
+        var lh: [Double] = []; eL.onHit = { lh.append($0 / 44100) }
+        let oL2 = UnsafeMutablePointer<Float>.allocate(capacity: 512), oR2 = UnsafeMutablePointer<Float>.allocate(capacity: 512)
+        let t0 = LinkClock.micros(hostTime: mach_absolute_time())
+        for blk in 0..<1200 {
+            if blk == 50 { eL.post(Event(kind: .padOn, id: FX.r8.rawValue)) }
+            eL.process(inL: nil, inR: nil, outL: oL2, outR: oR2, frames: 512, hostMicros: t0 + Int64(Double(blk * 512) / 44100 * 1e6))
+        }
+        let lg = zip(lh.dropFirst(2), lh.dropFirst()).map { $0 - $1 }, lbeat = 60 / bb.bpm
+        expect(lg.count > 20 && lg.allSatisfy { abs($0 / (lbeat / 2) - 1) < 0.01 }, "Link-locked 1/8 roll is evenly spaced (\(lg.count) gaps)")
         la.enable(false); lb.enable(false)
         return ok
     }

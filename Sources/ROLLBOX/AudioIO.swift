@@ -65,8 +65,8 @@ final class AudioIO {
         onEngine?(eng)
 
         var pid: AudioDeviceIOProcID?
-        try check(AudioDeviceCreateIOProcIDWithBlock(&pid, agg, nil) { [unowned self] _, inData, _, outData, _ in
-            self.render(inData, outData, eng)
+        try check(AudioDeviceCreateIOProcIDWithBlock(&pid, agg, nil) { [unowned self] _, inData, _, outData, outTime in
+            self.render(inData, outData, eng, outTime.pointee.mHostTime)
         }, "Audio start failed")
         procID = pid
         try check(AudioDeviceStart(agg, pid), "Audio start failed")
@@ -75,7 +75,7 @@ final class AudioIO {
     }
 
     // audio thread
-    private func render(_ inData: UnsafePointer<AudioBufferList>, _ outData: UnsafeMutablePointer<AudioBufferList>, _ eng: Engine) {
+    private func render(_ inData: UnsafePointer<AudioBufferList>, _ outData: UnsafeMutablePointer<AudioBufferList>, _ eng: Engine, _ hostTime: UInt64) {
         let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
         let outs = UnsafeMutableAudioBufferListPointer(outData)
         guard outs.count > 0, let outBuf = outs[0].mData?.assumingMemoryBound(to: Float.self) else { return }
@@ -91,7 +91,7 @@ final class AudioIO {
             if i < tapFrames, let t = tapBuf { scratchL[i] = t[i * tch]; scratchR[i] = tch > 1 ? t[i * tch + 1] : t[i * tch] }
             else { scratchL[i] = 0; scratchR[i] = 0 }
         }
-        eng.process(inL: scratchL, inR: scratchR, outL: outL, outR: outR, frames: frames)
+        eng.process(inL: scratchL, inR: scratchR, outL: outL, outR: outR, frames: frames, hostMicros: hostTime > 0 ? LinkClock.micros(hostTime: hostTime) : nil)
         for i in 0..<frames {
             outBuf[i * och] = outL[i]
             if och > 1 { outBuf[i * och + 1] = outR[i] }

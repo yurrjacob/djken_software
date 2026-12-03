@@ -18,6 +18,16 @@ final class LinkClock {
         return (abl_link_beat_at_time(audioState, t, 4), abl_link_tempo(audioState))
     }
 
+    // audio thread: the beat and tempo at a given Link-clock time (microseconds)
+    @inline(__always) func at(_ micros: Int64) -> (beat: Double, bpm: Double) {
+        abl_link_capture_audio_session_state(link, audioState)
+        return (abl_link_beat_at_time(audioState, micros, 4), abl_link_tempo(audioState))
+    }
+    static func micros(hostTime: UInt64) -> Int64 { // Link's clock on macOS is the host clock in microseconds
+        var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)
+        return Int64(hostTime / 1000 * UInt64(tb.numer) / UInt64(tb.denom))
+    }
+
     // app thread: change the shared tempo (rekordbox decks with LINK on follow it)
     func setTempo(_ bpm: Double) {
         let s = abl_link_create_session_state()

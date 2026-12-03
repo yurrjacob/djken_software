@@ -19,7 +19,7 @@ final class DemoPlayer {
         let eng = Engine(sampleRate: sr); engine = eng
         loop = style.map { DemoPlayer.makeLoop($0, sr: sr) } ?? [Float](repeating: 0, count: 1024); pos = 0
         let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
-        let n = AVAudioSourceNode(format: fmt) { [unowned self] _, _, count, abl in
+        let n = AVAudioSourceNode(format: fmt) { [unowned self] _, ts, count, abl in
             let frames = min(8192, Int(count)), bufs = UnsafeMutableAudioBufferListPointer(abl)
             let L = self.loop.count, rt = self.rate
             for i in 0..<frames {
@@ -27,7 +27,8 @@ final class DemoPlayer {
                 self.inBuf[i] = self.loop[p] + (self.loop[q] - self.loop[p]) * f
                 self.pos += rt; if self.pos >= Double(L) { self.pos -= Double(L) }
             }
-            eng.process(inL: self.inBuf, inR: self.inBuf, outL: self.outL, outR: self.outR, frames: frames)
+            let host = ts.pointee.mFlags.contains(.hostTimeValid) ? LinkClock.micros(hostTime: ts.pointee.mHostTime) : nil
+            eng.process(inL: self.inBuf, inR: self.inBuf, outL: self.outL, outR: self.outR, frames: frames, hostMicros: host)
             if bufs.count >= 2, let l = bufs[0].mData?.assumingMemoryBound(to: Float.self), let r = bufs[1].mData?.assumingMemoryBound(to: Float.self) {
                 for i in 0..<frames { l[i] = self.outL[i]; r[i] = self.outR[i] }
             }

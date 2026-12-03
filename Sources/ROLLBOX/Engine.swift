@@ -275,7 +275,9 @@ final class Engine {
     var oneRoll = true // a new roll pad takes over the running roll in step, instead of starting over
     var linkClock: LinkClock? // set by the app; used when linked is true
     var linked = false // rekordbox is in the Link session: its beats are the grid
-    var linkAhead: Int64 = 12_000 // microseconds between now and when this block is heard
+    // the grid glides toward the newest tempo estimate (or Link) instead of jumping, so rolls never stutter
+    var tgtOn = false, tgtT0: Double = 0, tgtBeat: Double = 0, tgtBpm: Double = 120
+    var lastHitBeat: Double = -1e9
     var k: [Float] = [0.8, 0.5, 0.4, 0.55, 0.6, 0.5, 0.5, 0.5] // drums, pitch, echo time, feedback, fx level, space, filter, (spare)
     var vol: Float = 1
     // sounds
@@ -356,16 +358,21 @@ final class Engine {
         case .vol: vol = Float(e.a)
         case .offset: offset = e.a * Double(sr) / 1000
         case .drum: drum = e.id
-        case .auto: tapMode = false; taps = 0; mult = 1
+        case .auto: tapMode = false; taps = 0; mult = 1; tgtOn = false
         case .scale: mult *= e.a; let bp = beatAt(n); bpm = clampd(bpm * e.a, 60, 200); gridBeat = bp; gridT0 = n - offset
         case .clock: clockBpm = e.a
-        case .grid: if !tapMode && !linked { anchor(e.a, e.b, keep: 0.4) } // Link wins over listening
+        case .grid: // a new tempo estimate: set it as the target, keeping today's beat numbering
+            if !tapMode && !linked {
+                let kf = beatAt(e.a + offset)
+                tgtT0 = e.a; tgtBeat = kf.rounded(); tgtBpm = e.b
+                if !tgtOn { tgtOn = true; anchor(e.a, e.b, keep: 0) } // first lock: jump straight there
+            }
         case .tap: tap(lat: e.a)
         case .rec: recOn = e.a > 0
         case .snap: snap = e.a > 0
         case .oneRoll: oneRoll = e.a > 0
-        case .link: linked = e.a > 0; if linked { tapMode = false }
-        case .setBpm: let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
+        case .link: linked = e.a > 0; if linked { tapMode = false }; tgtOn = false
+        case .setBpm: tgtOn = false; let bp = beatAt(n); bpm = clampd(e.a, 60, 200); gridBeat = bp; gridT0 = n - offset; tapMode = true // typed in: stop auto-following
         case .none: break
         }
     }
@@ -374,7 +381,7 @@ final class Engine {
         let t = n - lat * Double(sr)
         if taps > 0 && t - tapTimes[min(taps, 8) - 1] > Double(sr) * 2 { taps = 0 }
         if taps == 8 { for i in 0..<7 { tapTimes[i] = tapTimes[i + 1] }; taps = 7 }
-        tapTimes[taps] = t; taps += 1; tapMode = true
+        tapTimes[taps] = t; taps += 1; tapMode = true; tgtOn = false
         let nb = taps >= 2 ? clampd(Double(sr) * 60 * Double(taps - 1) / (tapTimes[taps - 1] - tapTimes[0]), 60, 200) : bpm
         anchor(t - offset, nb, keep: 0)
     }
@@ -383,7 +390,7 @@ final class Engine {
         voices[nextVoice] = Voice(buf: buf, p: 0, rate: 1, g: g, live: true); nextVoice = (nextVoice + 1) % voices.count
     }
     private func hit() {
-        onHit?(n)
+        onHit?(n); lastHitBeat = beatAt(n)
         let rate = pow(2, ((k[1] - 0.5) * 24 + pitchRise) / 12)
         voices[nextVoice] = Voice(buf: drum, p: 0, rate: rate, g: k[0], live: true); nextVoice = (nextVoice + 1) % voices.count
     }
@@ -392,7 +399,7 @@ final class Engine {
         if snap {
             // start on the next beat (or right now if we are only just past one)
             let lo = bp.rounded(.down)
-            if bp - lo < 0.12 { hit(); rollNext = lo + d } else { rollNext = lo + 1 }
+            if bp - lo < min(0.12, 0.45 * d) { hit(); rollNext = lo + d * ((bp - lo) / d + 0.5).rounded(.up) } else { rollNext = lo + 1 }
         } else {
             // start right away, then fall onto the grid
             hit(); rollNext = (bp / d).rounded(.down) * d + d
@@ -405,6 +412,7 @@ final class Engine {
         guard d != rollDiv else { return }
         let bp = beatAt(n), faster = d < rollDiv
         rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
+        if rollNext - lastHitBeat < 0.5 * d { rollNext += d } // never right on top of the last hit
         if faster { for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true } } // only cut tails when hits get closer together
     }
     private var lastStutter: FX = .stut4
@@ -488,8 +496,15 @@ final class Engine {
         }
     }
 
-    // audio thread. inL/inR may be nil (silence). thru=false: input is only used for tempo.
-    func process(inL: UnsafePointer<Float>?, inR: UnsafePointer<Float>?, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>, frames: Int) {
+    // glide the grid toward a target beat for sample n: big errors jump, small ones are nudged a little each block
+    private func glide(to target: Double, bpm newBpm: Double, frames: Int) {
+        let cur = beatAt(n), err = target - cur, blockBeats = Double(frames) / spb
+        let step = abs(err) > 0.3 ? err : max(-0.04 * blockBeats, min(0.04 * blockBeats, err * 0.15)) // at most 4% faster or slower
+        gridBeat = cur + step; gridT0 = n - offset; bpm = clampd(newBpm, 40, 250)
+    }
+
+    // audio thread. hostMicros: when this block reaches the speakers, on the Link clock (nil if unknown).
+    func process(inL: UnsafePointer<Float>?, inR: UnsafePointer<Float>?, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>, frames: Int, hostMicros: Int64? = nil) {
         if os_unfair_lock_trylock(lock) {
             let c = pendingCount
             for i in 0..<c { local[i] = pending[i] }
@@ -499,9 +514,13 @@ final class Engine {
             for i in 0..<c { handle(local[i]) }
         }
         if linked, let lc = linkClock {
-            // take the grid straight from Link for the first sample of this block (drum timing still shifts it)
-            let (b, t) = lc.now(ahead: linkAhead)
-            if t > 20 { bpm = clampd(t, 40, 250); gridBeat = b; gridT0 = n }
+            // Link's beat for the moment this block is heard. The song itself comes through ROLLBOX about two
+            // blocks after rekordbox sent it, so line the drums up with that, not with rekordbox's own clock.
+            let delay = Int64(2 * Double(frames) / Double(sr) * 1e6)
+            let (b, t) = hostMicros.map { lc.at($0 - delay) } ?? lc.now(ahead: 0)
+            if t > 20 { glide(to: b - offset / spb, bpm: t, frames: frames) }
+        } else if tgtOn && !tapMode {
+            glide(to: tgtBeat + (n - offset - tgtT0) / (Double(sr) * 60 / tgtBpm), bpm: tgtBpm, frames: frames)
         }
         let spb = self.spb
         let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.72
@@ -578,7 +597,8 @@ final class Engine {
             // drum rolls
             if rolling && rollNext - bp > max(rollDiv, 1) + 0.01 { rollNext = (bp / rollDiv).rounded(.up) * rollDiv } // tempo re-lock jumped: don't wait
             if rolling && bp >= rollNext {
-                hit(); rollNext += rollDiv
+                if bp - lastHitBeat > 0.45 * rollDiv { hit() } // too soon after the last hit: skip rather than flam
+                rollNext += rollDiv
                 if rollNext < bp { rollNext = (bp / rollDiv).rounded(.up) * rollDiv }
             }
             for v in 0..<voices.count where voices[v].live {
