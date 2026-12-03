@@ -145,6 +145,9 @@ final class Model: ObservableObject {
     var accent: Color { Color(hex: accentHex) }
     var sound: Int { min(3, Int(knobs[0] * 4)) }
 
+    // stay fully awake while another app (rekordbox) is in front: no App Nap, so LPD8 presses are never delayed
+    private let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
+                                                              reason: "Live audio effects for rekordbox")
     init() {
         let d = UserDefaults.standard
         knobs = (d.array(forKey: "knobs") as? [Double]) ?? KNOBS.map(\.def)
