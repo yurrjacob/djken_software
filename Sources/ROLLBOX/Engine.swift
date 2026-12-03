@@ -45,7 +45,7 @@ final class DelayLine {
 
 // one engine for every echo-type effect; kind decides the colour of the repeats
 final class Echo {
-    enum Kind { case hpf, lpf, crush, clean, spiral, dub }
+    enum Kind { case hpf, lpf, crush, clean, spiral, dub, bpf }
     let kind: Kind; let dl: DelayLine
     var on = false, send: Float = 0, d: Float, a: Float = 0, b: Float = 0, c: Float = 0, e: Float = 0
     var cnt = 0, hl: Float = 0, hr: Float = 0, ol: Float = 0, or: Float = 0
@@ -69,6 +69,7 @@ final class Echo {
             a += k1300 * (yl - a); b += k1300 * (yr - b); c += k140 * (a - c); e += k140 * (b - e)
             yl = tanh((a - c) * 1.5) / 1.5; yr = tanh((b - e) * 1.5) / 1.5
         case .spiral: a += k250 * (yl - a); b += k250 * (yr - b); yl = tanh(yl - a); yr = tanh(yr - b)
+        case .bpf: a += k1300 * (yl - a); b += k1300 * (yr - b); c += k250 * (a - c); e += k250 * (b - e); yl = (a - c) * 1.4; yr = (b - e) * 1.4
         case .clean: break
         }
         dl.push(il * send + (yl * 0.8 + yr * 0.2) * fb, ir * send + (yr * 0.8 + yl * 0.2) * fb)
@@ -177,27 +178,28 @@ enum FX: Int, CaseIterable {
     case horn, siren, laser, rewind, brake // new ones go at the end so saved layouts keep working
     case r32
     case stut2, stut4, stut8, stut16, buildup, echoout, own1, own2, own3, own4
+    case bpfecho, spiralDown, reverbUp, reverbDown // the RMX-1000 ones that were missing
     var name: String {
-        ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "White Noise", "Noise",
-         "Tremolo", "Pitch", "Delay", "Spiral", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Rewind", "Vinyl Brake", "Roll 1/32",
-         "Stutter 1/2", "Stutter 1/4", "Stutter 1/8", "Stutter 1/16", "Build-Up", "Echo Out", "My Sound 1", "My Sound 2", "My Sound 3", "My Sound 4"][rawValue]
+        ["Roll 1/1", "Roll 1/2", "Roll 1/4", "Roll 1/8", "Roll 1/16", "HPF Echo", "LPF Echo", "Crush Echo", "Noise", "White Noise",
+         "Tremolo", "Pitch", "Echo", "Spiral Up", "Dub Echo", "Reverb", "Shimmer", "Air Horn", "Siren", "Laser", "Back Spin", "Vinyl Brake", "Roll 1/32",
+         "Stutter 1/2", "Stutter 1/4", "Stutter 1/8", "Stutter 1/16", "Build-Up", "Release Echo", "My Sound 1", "My Sound 2", "My Sound 3", "My Sound 4",
+         "BPF Echo", "Spiral Down", "Reverb Up", "Reverb Down"][rawValue]
     }
     var rollBeats: Double? {
         switch self { case .r1: return 4; case .r2: return 2; case .r4: return 1; case .r8: return 0.5; case .r16: return 0.25; case .r32: return 0.125; default: return nil }
     }
-    static let rollChoices: [FX] = [.r1, .r2, .r4, .r8, .r16, .r32]
+    static let rollChoices: [FX] = [.r1, .r2, .r4, .r8, .r16]
     var stutterBeats: Double? { switch self { case .stut2: return 0.5; case .stut4: return 0.25; case .stut8: return 0.125; case .stut16: return 0.0625; default: return nil } }
     var ownSlot: Int? { switch self { case .own1: return 0; case .own2: return 1; case .own3: return 2; case .own4: return 3; default: return nil } }
     static let own: [FX] = [.own1, .own2, .own3, .own4]
     // the effect-pad menu, in groups (rolls have their own row)
+    // exactly the RMX-1000's effects, in its own sections
     static let groups: [(String, [FX])] = [
-        ("Big moments", [.buildup, .echoout]),
-        ("Stutter (loops the song)", [.stut2, .stut4, .stut8, .stut16]),
-        ("Echo and space", [.hpfecho, .lpfecho, .crushecho, .delay, .dub, .spiral, .reverb, .shimmer]),
-        ("Build and texture", [.riser, .noise, .trem, .pitch]),
-        ("DJ sounds", [.horn, .siren, .laser]),
-        ("Track tricks", [.rewind, .brake]),
+        ("Build Up", [.bpfecho, .delay, .riser, .spiral, .reverbUp]),
+        ("Break Down", [.hpfecho, .lpfecho, .crushecho, .spiralDown, .reverbDown]),
+        ("Release", [.rewind, .echoout, .brake]),
     ]
+    static let rmx: Set<FX> = Set(groups.flatMap { $0.1 })
 }
 extension Array { subscript(safe i: Int) -> Element? { i >= 0 && i < count ? self[i] : nil } }
 
@@ -211,30 +213,34 @@ extension FX {
         case .r8: return "Hold: plays the drum twice per beat. The classic build-up roll."
         case .r16: return "Hold: plays the drum 4 times per beat. Fast, tense roll."
         case .r32: return "Hold: plays the drum 8 times per beat. A buzz-roll right before a drop."
+        case .bpfecho: return "Build up: echoes the music through a narrow, telephone-like filter."
+        case .spiralDown: return "Break down: an echo that slows down and drops in pitch the longer you hold it."
+        case .reverbUp: return "Build up: the reverb grows bigger and louder the longer you hold it."
+        case .reverbDown: return "Break down: the music melts away into reverb. Let go to bring it back."
         case .hpfecho: return "Echoes the music. Each repeat gets thinner. Let go and the echo fades out on its own."
         case .lpfecho: return "Echoes the music. Each repeat gets darker and more muffled."
         case .crushecho: return "Echoes the music with a gritty, lo-fi, crunchy sound."
-        case .delay: return "A clean echo in time with the beat."
+        case .delay: return "Build up: a clean echo in time with the beat."
         case .dub: return "A warm, dark, reggae-style echo that keeps going."
-        case .spiral: return "An echo that speeds up and rises in pitch the longer you hold it."
+        case .spiral: return "Build up: an echo that speeds up and rises in pitch the longer you hold it."
         case .reverb: return "Makes the music sound like it is in a huge room. Great for a break."
         case .shimmer: return "A bright, dreamy reverb that floats an octave up."
-        case .riser: return "Hold to build tension: noise rises and the bass fades out. Let go right on the drop."
+        case .riser: return "Build up: white noise sweeps up and the bass thins out. Let go right on the drop."
         case .noise: return "Adds a burst of white noise while held."
         case .trem: return "Chops the volume up and down in time with the beat."
         case .pitch: return "Hold while rolling: the drum rolls rise in pitch, like a build-up."
         case .horn: return "One air horn blast per hit."
         case .siren: return "A siren that rises and falls in time while held."
         case .laser: return "A laser zap per hit."
-        case .rewind: return "Spins the track backwards like a DJ rewind. Let go and it jumps back."
-        case .brake: return "Slows the track to a stop like pressing stop on a turntable. Let go to restart."
+        case .rewind: return "Release: spins the track backwards like a DJ back spin. Let go and the music comes straight back."
+        case .brake: return "Release: slows the track to a stop like a turntable. Let go and the music comes straight back."
         case .stut2: return "Hold: repeats the last half-beat of the song over and over. Let go to carry on."
         case .stut4: return "Hold: repeats a quarter-beat slice of the song, a fast stutter."
         case .stut8: return "Hold: repeats a tiny slice of the song, a machine-gun stutter."
         case .stut16: return "Hold: repeats a very tiny slice, it turns into a buzz."
         case .buildup: return "Hold for a full build-up: rolls speed up, the bass thins out, noise rises. Let go on the drop."
-        case .echoout: return "Hold: the song echoes out to silence. Switch or stop the track in rekordbox, then let go to bring the music back."
-        case .own1, .own2, .own3, .own4: return "Plays your own sound once per hit. Load one with the ⌄ menu."
+        case .echoout: return "Release: the song echoes out to silence while held. Let go to bring the music back."
+        case .own1, .own2, .own3, .own4: return "Plays your own sound once per hit."
         }
     }
     var icon: String {
@@ -257,6 +263,10 @@ extension FX {
         case .buildup: return "chart.line.uptrend.xyaxis"
         case .echoout: return "speaker.wave.2.circle"
         case .own1, .own2, .own3, .own4: return "star.fill"
+        case .bpfecho: return "repeat"
+        case .spiralDown: return "tornado"
+        case .reverbUp: return "water.waves.and.arrow.up"
+        case .reverbDown: return "water.waves.and.arrow.down"
         }
     }
 }
@@ -290,8 +300,9 @@ final class Engine {
     var rollDiv: Double = 0, rollNext: Double = 0, rolling = false
     var pitchRise: Float = 0
     // effects
-    let hpf: Echo, lpf: Echo, crush: Echo, delay: Echo, spiral: Echo, dub: Echo
-    let rev: FDN, shim: FDN, oct: OctaveUp
+    let hpf: Echo, lpf: Echo, crush: Echo, delay: Echo, spiral: Echo, dub: Echo, bpf: Echo, spiralDn: Echo
+    let rev: FDN, shim: FDN, oct: OctaveUp, revUp: FDN, revDn: FDN
+    var spiralDnT: Float = 0, revUpT: Float = 0, rvDnOn = false
     var shimFb: Float = 0, djf = Biquad(), djOn = false, riserHp = Biquad(), noiseHp = Biquad(), riseNz = Biquad()
     // track tricks: the track is read back from this tape at a changing speed
     let tape: DelayLine; var tapeD: Float = 0, tapeRate: Float = 1, tapeGain: Float = 1, brakeOn = false, rewindOn = false
@@ -324,7 +335,8 @@ final class Engine {
         tape = DelayLine(Int(8 * sampleRate)); outEcho = Echo(.lpf, sr: Float(sampleRate))
         hpf = Echo(.hpf, sr: sr); lpf = Echo(.lpf, sr: sr); crush = Echo(.crush, sr: sr)
         delay = Echo(.clean, sr: sr); spiral = Echo(.spiral, sr: sr); dub = Echo(.dub, sr: sr)
-        rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr)
+        rev = FDN(sr: sr); shim = FDN(sr: sr); oct = OctaveUp(sr: sr); revUp = FDN(sr: sr); revDn = FDN(sr: sr)
+        bpf = Echo(.bpf, sr: sr); spiralDn = Echo(.spiral, sr: sr)
         noiseHp.set(.hp, 2500, 0.7, sr)
         kLow = 1 - exp(-TAU * 120 / sr)
         fr = sampleRate / 256; ow = Int((6 * fr).rounded())
@@ -448,6 +460,10 @@ final class Engine {
             buildOn = true; buildStart = beatAt(n); if !riserOn { riser = 0 }; riserOn = true
             if oneRoll && rolling { switchRoll(1) } else { startRoll(1) }
         case .echoout: eoOn = true; eoT = 0; outEcho.on = true
+        case .bpfecho: bpf.on = true
+        case .spiralDown: spiralDn.on = true; spiralDnT = 0
+        case .reverbUp: revUp.on = true; revUpT = 0
+        case .reverbDown: revDn.on = true; rvDnOn = true
         case .own1, .own2, .own3, .own4: oneShot(6 + fx.ownSlot!, 0.5 + k[4] * 0.5)
         default: break
         }
@@ -491,6 +507,10 @@ final class Engine {
             // back to the roll pad still held, at its own speed, or stop
             if rollDepth > 0, let d = FX(rawValue: rollStack[rollDepth - 1])?.rollBeats { oneRoll ? switchRoll(d) : startRoll(d) } else { rolling = false }
         case .echoout: eoOn = false; outEcho.on = false
+        case .bpfecho: bpf.on = false
+        case .spiralDown: spiralDn.on = false
+        case .reverbUp: revUp.on = false
+        case .reverbDown: revDn.on = false; rvDnOn = false
         default: break
         }
     }
@@ -524,7 +544,9 @@ final class Engine {
         let spb = self.spb
         let echoBeats: Float = [0.25, 0.5, 0.75, 1][min(3, Int(k[2] * 4))], fb = 0.2 + k[3] * 0.72
         let wet = k[4] * 1.2, size = 0.5 + k[5] * 1.5, rt = 0.8 + k[5] * 7
-        rev.config(size, rt); shim.config(size * 1.2, rt * 1.6)
+        rev.config(size, rt); shim.config(size * 1.2, rt * 1.6); revDn.config(size * 1.2, rt * 1.5)
+        if revUp.on { revUpT = min(1, revUpT + Float(frames) / (4 * Float(spb))) }
+        revUp.config(0.6 + revUpT * 1.4, 1 + revUpT * 8)
         let f = k[6]
         if f < 0.47 { djf.set(.lp, 20 * pow(1000, f / 0.47), 0.9, sr); djOn = true }
         else if f > 0.53 { djf.set(.hp, 20 * pow(250, (f - 0.53) / 0.47), 0.9, sr); djOn = true }
@@ -541,6 +563,8 @@ final class Engine {
         if eoOn { eoT += blk; if eoT > fspb { outEcho.on = false } } // catch one beat, then let it ring
         if held[FX.pitch.rawValue] { pitchRise = min(24, pitchRise + 12 * blk / (4 * fspb)) }
         if spiral.on { spiralT = min(1, spiralT + blk / (4 * fspb)) }
+        if spiralDn.on { spiralDnT = min(1, spiralDnT + blk / (4 * fspb)) }
+        let dSpiralDn = fspb * min(1, pow(2, -4 + 4 * spiralDnT)) // 1/16 beat stretching out to a whole beat: pitch falls
         let dEcho = echoBeats * fspb, dDelay = 0.5 * fspb, dDub = 0.75 * fspb, dSpiral = fspb * max(1 / 16, pow(2, -4 * spiralT))
         let nzLvl = k[4] * 0.5, trem = held[FX.trem.rawValue], nz = held[FX.noise.rawValue], siren = held[FX.siren.rawValue]
         let nzRate = nz ? 1 / (0.25 * fspb) : 1 / fspb
@@ -576,7 +600,9 @@ final class Engine {
             }
             // echo out: catch the last beat in an echo, fade the song out under it
             outEcho.step(l, r, Float(0.75 * spb), 0.72)
-            dryG += ((eoOn ? 0 : 1) - dryG) * (eoOn ? 4 / fspb : 0.002)
+            revDn.step(l, r, 0) // reverb down catches the music before it fades
+            let duck = eoOn || rvDnOn
+            dryG += ((duck ? 0 : 1) - dryG) * (duck ? (rvDnOn ? 1 / fspb : 4 / fspb) : 0.002)
             if dryG < 0.999 { l *= dryG; r *= dryG }
             // dry path: DJ filter, riser HPF, tremolo
             if djOn { l = djf.L(l); r = djf.R(r) }
@@ -586,7 +612,10 @@ final class Engine {
             if tremEnv > 1e-4 { let g = 1 - tremEnv * (0.5 - 0.5 * tanh(sin(TAU * Float((bp * 4).truncatingRemainder(dividingBy: 1))) * 6)); l *= g; r *= g }
             var yl = l, yr = r
             hpf.step(l, r, dEcho, fb); lpf.step(l, r, dEcho, fb); crush.step(l, r, dEcho, fb)
-            yl += hpf.ol + lpf.ol + crush.ol + outEcho.ol; yr += hpf.or + lpf.or + crush.or + outEcho.or
+            bpf.step(l, r, dEcho, fb); spiralDn.step(l, r, dSpiralDn, 0.8); revUp.step(l, r, 0)
+            let ru = revUpT * revUpT * 1.6
+            yl += hpf.ol + lpf.ol + crush.ol + outEcho.ol + bpf.ol + (spiralDn.ol + revUp.ol * ru + revDn.ol * 1.3) * wet
+            yr += hpf.or + lpf.or + crush.or + outEcho.or + bpf.or + (spiralDn.or + revUp.or * ru + revDn.or * 1.3) * wet
             delay.step(l, r, dDelay, 0.5); spiral.step(l, r, dSpiral, 0.82)
             dub.step(l, r, dDub * (1 + 0.002 * sin(lfoStep * Float(n.truncatingRemainder(dividingBy: Double(sr) / 0.3)))), 0.72)
             rev.step(l, r, 0)

@@ -41,7 +41,7 @@ enum SelfTest {
         expect(a.hits.count >= 7 && errs.dropFirst().allSatisfy { $0 < 10 }, "roll 1/4 hits land on the kicks (\(errs.map { Int($0) }) ms)")
         let (b, _) = render(25, 124, 128, changeAt: 10, events: [])
         expect(abs(b.bpm - 128) < 0.2 && b.locked, "follows a tempo change to 128 (got \(b.bpm))")
-        let all: [FX] = [.hpfecho, .lpfecho, .crushecho, .noise, .trem, .riser, .pitch, .r8, .delay, .spiral, .dub, .reverb, .shimmer, .horn, .siren, .laser, .rewind, .buildup, .stut8]
+        let all: [FX] = [.hpfecho, .lpfecho, .crushecho, .noise, .trem, .riser, .pitch, .r8, .delay, .spiral, .dub, .reverb, .shimmer, .horn, .siren, .laser, .rewind, .buildup, .stut8, .bpfecho, .spiralDown, .reverbUp, .reverbDown]
         var evs = all.map { (4.0, Event(kind: .padOn, id: $0.rawValue)) }
         evs += [0, 3, 4, 5].map { (4.0, Event(kind: .knob, id: $0, a: 1)) }; evs.append((4.0, Event(kind: .knob, id: 6, a: 0.9)))
         let (c, _) = render(14, 126, 126, changeAt: 99, events: evs)
