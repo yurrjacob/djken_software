@@ -88,7 +88,7 @@ enum Target {
 
 struct Setup: Codable { var name: String; var slots: [Int]; var knobs: [Double]; var rolls: [Int]? }
 
-enum Tab: String, CaseIterable { case play = "Play", mapping = "Mapping", settings = "Settings" }
+enum Tab: String, CaseIterable { case play = "Play", recordings = "Recordings", mapping = "Mapping", settings = "Settings" }
 
 // MARK: - Model
 
@@ -112,6 +112,11 @@ final class Model: ObservableObject {
     @Published var recording = false
     @Published var recNote = ""
     @Published var demoOn = false
+    @Published var demoStyle: BeatStyle = .house
+    @Published var demoBpm: Double = 124
+    @Published var recordings: [URL] = []
+    @Published var playing: URL? = nil
+    @Published var playProgress: Double = 0
     @Published var learnTarget: Int? = nil
     @Published var setups: [Setup] { didSet { UserDefaults.standard.set(try? JSONEncoder().encode(setups), forKey: "setups") } }
     @Published var setupName: String { didSet { UserDefaults.standard.set(setupName, forKey: "setup") } }
@@ -160,6 +165,7 @@ final class Model: ObservableObject {
         timers.append(Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.refresh() })
         pollAudio()
         updater.startChecking()
+        loadRecordings()
         NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] ev in self?.key(ev) == true ? nil : ev }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.io.stop(); self?.demo.stop() }
     }
@@ -188,10 +194,47 @@ final class Model: ObservableObject {
             demo.stop(); demoOn = false; engine = nil; pollAudio()
         } else {
             io.stop()
-            do { attach(try demo.start()); demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
+            do { attach(try demo.start(demoStyle)); demo.rate = demoBpm / demoStyle.bpm; demoOn = true; audioOK = true; audioText = "Test beat on your Mac's speakers" }
             catch { audioText = "Couldn't start the test beat"; pollAudio() }
         }
     }
+    func setDemoStyle(_ st: BeatStyle) {
+        demoStyle = st; demoBpm = st.bpm
+        if demoOn { demo.stop(); demoOn = false; toggleDemo() }
+    }
+    func nudgeDemo(_ d: Double) { demoBpm = min(180, max(70, demoBpm + d)); demo.rate = demoBpm / demoStyle.bpm }
+
+    // recordings live in Music/ROLLBOX; the Recordings page lists and plays them
+    var recDir: URL { FileManager.default.urls(for: .musicDirectory, in: .userDomainMask)[0].appendingPathComponent("ROLLBOX") }
+    private var player: AVAudioPlayer?
+    func loadRecordings() {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: recDir, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        recordings = files.filter { $0.pathExtension.lowercased() == "wav" }.sorted {
+            ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast)
+        }
+    }
+    func play(_ u: URL) {
+        if playing == u { player?.stop(); playing = nil; return }
+        player = try? AVAudioPlayer(contentsOf: u); player?.play(); playing = player == nil ? nil : u
+    }
+    func duration(_ u: URL) -> String {
+        guard let f = try? AVAudioFile(forReading: u) else { return "" }
+        let s = Int(Double(f.length) / f.fileFormat.sampleRate); return String(format: "%d:%02d", s / 60, s % 60)
+    }
+    func renameRecording(_ u: URL) {
+        let a = NSAlert(); a.messageText = "Rename recording"
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.stringValue = u.deletingPathExtension().lastPathComponent; a.accessoryView = f
+        a.addButton(withTitle: "Rename"); a.addButton(withTitle: "Cancel"); a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let name = f.stringValue.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-"); guard !name.isEmpty else { return }
+        try? FileManager.default.moveItem(at: u, to: u.deletingLastPathComponent().appendingPathComponent(name + ".wav")); loadRecordings()
+    }
+    func trashRecording(_ u: URL) {
+        if playing == u { player?.stop(); playing = nil }
+        try? FileManager.default.trashItem(at: u, resultingItemURL: nil); loadRecordings()
+    }
+
     private func refresh() {
         if clockOn && Date().timeIntervalSince(lastClock) > 1 { clockOn = false; send(Event(kind: .clock, a: 0)) }
         guard let e = engine else { return }
@@ -204,6 +247,7 @@ final class Model: ObservableObject {
         if e.pkIn > 0.003 { lastSound = Date() }; e.pkIn = 0
         audioSilent = !demoOn && audioOK && Date().timeIntervalSince(lastSound) > 8
         drainRecording()
+        if let p = player, playing != nil { playProgress = p.duration > 0 ? p.currentTime / p.duration : 0; if !p.isPlaying { playing = nil } }
     }
     func send(_ ev: Event) { engine?.post(ev) }
 
@@ -350,10 +394,10 @@ final class Model: ObservableObject {
     func toggleRec() {
         guard let e = engine else { return }
         if recording {
-            send(Event(kind: .rec, a: 0)); drainRecording(); recFile = nil; recording = false; recNote = "Saved to Music › ROLLBOX"
+            send(Event(kind: .rec, a: 0)); drainRecording(); recFile = nil; recording = false; recNote = "Saved. Find it on the Recordings page."; loadRecordings()
             return
         }
-        let dir = FileManager.default.urls(for: .musicDirectory, in: .userDomainMask)[0].appendingPathComponent("ROLLBOX")
+        let dir = recDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH-mm"
         let url = dir.appendingPathComponent("ROLLBOX \(fmt.string(from: Date())).wav")
@@ -407,6 +451,7 @@ struct Page: View {
             Group {
                 switch m.tab {
                 case .play: PlayPage()
+                case .recordings: RecordingsPage()
                 case .mapping: MappingPage()
                 case .settings: SettingsPage()
                 }
@@ -474,9 +519,12 @@ struct TopBar: View {
     @EnvironmentObject var m: Model
     var body: some View {
         HStack(spacing: 32) {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 6).fill(m.accent).frame(width: 18, height: 18)
-                Text("ROLLBOX").font(.system(size: 14, weight: .bold)).tracking(4).foregroundStyle(.white)
+            HStack(spacing: 12) {
+                Logo(size: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ROLLBOX").font(.system(size: 15, weight: .bold)).tracking(4).foregroundStyle(.white)
+                    Text("by JKEN").font(.system(size: 10, weight: .semibold)).tracking(2).foregroundStyle(DIM)
+                }
             }
             HStack(spacing: 6) {
                 ForEach(Tab.allCases, id: \.self) { t in
@@ -510,6 +558,29 @@ struct TopBar: View {
     }
 }
 
+// the app icon, drawn live so it follows the chosen color
+struct Logo: View {
+    @EnvironmentObject var m: Model
+    let size: CGFloat
+    var body: some View {
+        let pad = size * 0.27, gap = size * 0.07
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.24).fill(LinearGradient(colors: [Color(hex: "#221838"), Color(hex: "#0e0c16")], startPoint: .top, endPoint: .bottom))
+                .overlay(RoundedRectangle(cornerRadius: size * 0.24).stroke(m.accent.opacity(0.45), lineWidth: 1))
+            VStack(spacing: gap) {
+                HStack(spacing: gap) { cell(false); cell(true) }
+                HStack(spacing: gap) { cell(false); cell(false) }
+            }
+        }.frame(width: size, height: size)
+        .shadow(color: m.accent.opacity(0.35), radius: 6)
+    }
+    func cell(_ lit: Bool) -> some View {
+        RoundedRectangle(cornerRadius: size * 0.06)
+            .fill(lit ? AnyShapeStyle(LinearGradient(colors: [m.accent.mix(.white, 0.3), m.accent.mix(.black, 0.1)], startPoint: .top, endPoint: .bottom)) : AnyShapeStyle(Color(hex: "#2e2642")))
+            .frame(width: size * 0.27, height: size * 0.27)
+    }
+}
+
 struct Pill: View {
     let title: String, fill: Color?, text: Color, height: CGFloat, action: () -> Void
     init(_ t: String, fill: Color? = nil, text: Color = .white, height: CGFloat = 36, action: @escaping () -> Void) { title = t; self.fill = fill; self.text = text; self.height = height; self.action = action }
@@ -528,9 +599,9 @@ struct PlayPage: View {
     var body: some View {
         VStack(spacing: 24) {
             HStack(spacing: 24) {
-                TempoCard().frame(width: 430)
+                TempoCard().frame(width: 420)
                 DrumCard()
-                ConnectionsCard().frame(width: 340)
+                ConnectionsCard().frame(width: 420)
             }.frame(height: 170)
             HStack(spacing: 24) {
                 PadsCard()
@@ -604,8 +675,24 @@ struct ConnectionsCard: View {
                     Status(ok: m.audioOK && !m.audioSilent, text: m.audioSilent ? "No sound from rekordbox" : m.audioText)
                     if m.audioSilent { Button("Fix") { NSWorkspace.shared.open(PERMISSION_URL) }.buttonStyle(.link).font(.system(size: 13)) }
                 }
-                Pill(m.demoOn ? "■  Stop test beat" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
-                    .explains("Plays a built-in house beat through your Mac's speakers so you can try every pad and knob.", m)
+                HStack(spacing: 8) {
+                    Pill(m.demoOn ? "■  Stop" : "▶  Test beat", fill: m.demoOn ? m.accent.opacity(0.35) : nil, height: 32) { m.toggleDemo() }
+                        .explains("Plays a built-in beat through your Mac's speakers so you can try every pad and knob without rekordbox.", m)
+                    Menu {
+                        ForEach(BeatStyle.allCases, id: \.self) { st in Button("\(st.rawValue)  (\(Int(st.bpm)) BPM)") { m.setDemoStyle(st) } }
+                    } label: { Text(m.demoStyle.rawValue).font(.system(size: 13, weight: .semibold)) }
+                    .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 14).frame(height: 32)
+                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+                    .explains("Pick the style of test beat: House, Tech House, Hip-Hop or EDM.", m)
+                    HStack(spacing: 0) {
+                        Button { m.nudgeDemo(-1) } label: { Text("−").frame(width: 28, height: 32) }.buttonStyle(.plain)
+                        Text("\(Int(m.demoBpm))").font(.system(size: 13, weight: .semibold)).monospacedDigit().frame(width: 32)
+                        Button { m.nudgeDemo(1) } label: { Text("+").frame(width: 28, height: 32) }.buttonStyle(.plain)
+                    }
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    .background(Capsule().fill(CARD2)).overlay(Capsule().stroke(LINE))
+                    .explains("Speeds the test beat up or slows it down, like a pitch fader. Watch ROLLBOX re-lock to the new BPM.", m)
+                }
             }
         }
     }
@@ -745,6 +832,69 @@ struct Status: View {
     let ok: Bool, text: String
     var body: some View {
         HStack(spacing: 10) { Circle().fill(ok ? OK : BAD).frame(width: 8, height: 8); Text(text).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)).lineLimit(1) }
+    }
+}
+
+// MARK: - Recordings
+
+struct RecordingsPage: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        Card("RECORDINGS", help: "Everything you record with the Record button, effects included. Saved as WAV files in your Music folder, inside ROLLBOX.") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(m.recordings.isEmpty ? "" : "\(m.recordings.count) recording\(m.recordings.count == 1 ? "" : "s")").font(.system(size: 13)).foregroundStyle(DIM)
+                    Spacer()
+                    Pill(m.recording ? "● Stop recording" : "● Record", fill: m.recording ? BAD : nil, height: 32) { m.toggleRec() }
+                    Pill("Open folder", height: 32) { try? FileManager.default.createDirectory(at: m.recDir, withIntermediateDirectories: true); NSWorkspace.shared.open(m.recDir) }
+                }
+                if m.recordings.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "waveform").font(.system(size: 34)).foregroundStyle(m.accent)
+                        Text("No recordings yet").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                        Text("Press Record, play your set, then press it again. It shows up here.").font(.system(size: 13)).foregroundStyle(DIM)
+                    }.frame(maxWidth: .infinity).padding(.top, 120)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 8) { ForEach(m.recordings, id: \.self) { RecRow(u: $0) } }
+                    }
+                }
+            }
+        }
+        .onAppear { m.loadRecordings() }
+    }
+}
+
+struct RecRow: View {
+    @EnvironmentObject var m: Model
+    let u: URL
+    var body: some View {
+        let on = m.playing == u
+        HStack(spacing: 16) {
+            Button { m.play(u) } label: {
+                Image(systemName: on ? "stop.fill" : "play.fill").font(.system(size: 13)).foregroundStyle(on ? Color.white : m.accent)
+                    .frame(width: 36, height: 36).background(Circle().fill(on ? m.accent : CARD))
+            }.buttonStyle(.plain)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(u.deletingPathExtension().lastPathComponent).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                if on {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.1))
+                            Capsule().fill(m.accent).frame(width: g.size.width * m.playProgress)
+                        }
+                    }.frame(height: 4)
+                } else {
+                    Text(m.duration(u)).font(.system(size: 12)).foregroundStyle(DIM)
+                }
+            }
+            Spacer()
+            Pill("Show in Finder", height: 30) { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+            Pill("Rename", height: 30) { m.renameRecording(u) }
+            Button { m.trashRecording(u) } label: { Image(systemName: "trash").foregroundStyle(DIM).frame(width: 30, height: 30) }.buttonStyle(.plain).help("Move to Trash")
+        }
+        .padding(.horizontal, 16).frame(height: 64)
+        .background(RoundedRectangle(cornerRadius: 14).fill(CARD2.opacity(0.7)))
     }
 }
 
