@@ -397,9 +397,10 @@ final class Engine {
     }
     // change speed mid-roll: keep the grid, cut the old hits' tails so nothing stacks up
     private func switchRoll(_ d: Double) {
-        let bp = beatAt(n)
+        guard d != rollDiv else { return }
+        let bp = beatAt(n), faster = d < rollDiv
         rollDiv = d; rollNext = (bp / d).rounded(.down) * d + d
-        for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true }
+        if faster { for v in 0..<voices.count where voices[v].live && voices[v].buf < 4 { voices[v].fading = true } } // only cut tails when hits get closer together
     }
     private func press(_ id: Int) {
         guard let fx = FX(rawValue: id) else { return }
@@ -437,9 +438,11 @@ final class Engine {
         guard let fx = FX(rawValue: id) else { return }
         held[id] = false
         if fx.rollBeats != nil {
+            let wasPlaying = rollDepth > 0 && rollStack[rollDepth - 1] == id
             var j = 0
             for i in 0..<rollDepth where rollStack[i] != id { rollStack[j] = rollStack[i]; j += 1 }
             rollDepth = j
+            if oneRoll && rolling && !wasPlaying && j > 0 { return } // let go of a pad underneath: the playing roll carries on untouched
             if j > 0, let d = FX(rawValue: rollStack[j - 1])?.rollBeats { oneRoll && rolling ? switchRoll(d) : startRoll(d) } else { rolling = false }
             return
         }

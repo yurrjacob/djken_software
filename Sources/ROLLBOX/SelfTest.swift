@@ -56,6 +56,12 @@ enum SelfTest {
         let beat = 60.0 / 124, offs = f.hits.map { h -> Double in let k = kf.min { abs($0 - h) < abs($1 - h) }!; return abs(h - k).truncatingRemainder(dividingBy: beat / 2) }
         let gaps = zip(f.hits.dropFirst(), f.hits).map { $0 - $1 }
         expect(offs.allSatisfy { $0 < 0.01 || beat / 2 - $0 < 0.01 } && gaps.allSatisfy { $0 > beat / 2 - 0.01 }, "switching 1/4 to 1/8 stays on the grid with no doubled hits")
+        // hold 1/2, add 1/4, add 1/8, then let go of 1/2 and 1/4: the 1/8 roll must keep going with no gap
+        let r2 = FX.r2.rawValue
+        let (g, _) = render(20, 124, 124, changeAt: 99, events: [(11.0, Event(kind: .padOn, id: r2)), (12.0, Event(kind: .padOn, id: r4)), (13.0, Event(kind: .padOn, id: r8)),
+                                                                 (14.0, Event(kind: .padOff, id: r2)), (14.6, Event(kind: .padOff, id: r4)), (16.0, Event(kind: .padOff, id: r8))])
+        let later = g.hits.filter { $0 > 13.3 && $0 < 15.9 }, gapsG = zip(later.dropFirst(), later).map { $0 - $1 }
+        expect(gapsG.allSatisfy { abs($0 - beat / 2) < 0.01 }, "letting go of the pads underneath keeps the 1/8 roll steady (gaps \(gapsG.map { Int($0 * 1000) }) ms)")
         return ok
     }
 }
