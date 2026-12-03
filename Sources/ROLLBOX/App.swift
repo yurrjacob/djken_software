@@ -87,7 +87,7 @@ let SIMPLE_KNOB_HELP = [
     "How many times the echo repeats before fading. Turn it up for long tails.",
     "How big the reverb sounds. Higher means a bigger room and a longer tail.",
 ]
-enum PlayMode: String, CaseIterable { case simple = "Simple", rmx = "RMX", lpd8 = "LPD8" }
+enum PlayMode: String, CaseIterable { case simple = "Simple", lpd8 = "LPD8" }
 let ISO_MODES = ["Isolator", "Cut / Add", "Trans / Roll", "Gate / Drive"]
 let ISO_SIDES = [("KILL", "BOOST"), ("CUT", "ADD"), ("TRANS", "ROLL"), ("GATE", "DRIVE")]
 let PAD_ROLES = ["Build Up", "Break Down", "Isolate", "Release"] // pads 5-8
@@ -149,8 +149,9 @@ final class Model: ObservableObject {
     @Published var fxDrums = false { didSet { pushSource() } }
     @Published var uiLocked = false
     // Simple = the original ROLLBOX (hold any effect, original knobs). RMX and LPD8 = the full RMX-1000 layout, two ways of showing it.
-    @Published private(set) var mode: PlayMode = PlayMode(rawValue: UserDefaults.standard.string(forKey: "playMode") ?? "") ?? .simple
+    @Published private(set) var mode: PlayMode = Model.savedMode
     var simple: Bool { mode == .simple }
+    static var savedMode: PlayMode { UserDefaults.standard.string(forKey: "playMode") == "Simple" || UserDefaults.standard.string(forKey: "playMode") == nil ? .simple : .lpd8 } // the old RMX mode becomes LPD8
     var kdefs: [KnobDef] { simple ? SIMPLE_KNOBS : KNOBS }
     var khelp: [String] { simple ? SIMPLE_KNOB_HELP : KNOB_HELP }
     private var knobKey: String { simple ? "knobs" : "knobs-rmx" }
@@ -220,7 +221,7 @@ final class Model: ObservableObject {
                                                               reason: "Live audio effects for rekordbox")
     init() {
         let d = UserDefaults.standard
-        let startMode = PlayMode(rawValue: d.string(forKey: "playMode") ?? "") ?? .simple
+        let startMode = Model.savedMode
         knobs = (d.array(forKey: startMode == .simple ? "knobs" : "knobs-rmx") as? [Double]) ?? (startMode == .simple ? SIMPLE_KNOBS : KNOBS).map(\.def)
         let ss = ((d.array(forKey: "slots-simple") as? [Int]) ?? []).compactMap { FX(rawValue: $0) }.filter { FX.rmx.contains($0) }
         simpleSlots = ss.count == 4 ? ss : [.riser, .delay, .hpfecho, .brake]
@@ -764,7 +765,7 @@ struct TopBar: View {
                 }
             }
             Spacer()
-            ModePicker().explains("Simple: the original ROLLBOX, hold any effect. RMX: the full RMX-1000 layout. LPD8: the RMX layout drawn as your controller.", m)
+            ModePicker().explains("Simple: the original ROLLBOX, hold any effect. LPD8: everything the RMX-1000 has, drawn as your controller.", m)
             Menu {
                 ForEach(m.setups, id: \.name) { st in
                     Button { m.loadSetup(st.name) } label: { Text(st.name == m.setupName ? "✓ " + st.name : "    " + st.name) }
@@ -864,7 +865,7 @@ struct PlayPage: View {
             } else {
                 QuickBar().frame(height: 96)
                 ControlsStrip().fixedSize(horizontal: false, vertical: true)
-                if m.mode == .lpd8 { LPD8Card() } else { HStack(spacing: 20) { PadsCard(); KnobsCard().frame(width: 390) } }
+                LPD8Card()
             }
             HintBar()
         }
@@ -1012,7 +1013,7 @@ struct ModePicker: View {
     @EnvironmentObject var m: Model
     var body: some View {
         Picker("", selection: Binding(get: { m.mode }, set: { m.setMode($0) })) { ForEach(PlayMode.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 210)
+            .pickerStyle(.segmented).labelsHidden().frame(width: 150)
     }
 }
 struct QuickBar: View {
@@ -1181,19 +1182,6 @@ struct Chip: View {
     }
 }
 
-struct PadsCard: View {
-    @EnvironmentObject var m: Model
-    var body: some View {
-        Card("PADS", help: "Pads match the LPD8: 5 to 8 on top, 1 to 4 below. Pads 5, 6 and 7 switch an RMX section on and off (tap again to stop). Pad 8 is the Release lever: hold it to release, and it switches the other sections off. Pads 1 to 4 roll while you hold them. Click ⌄ to pick which effect a pad uses.") {
-            VStack(alignment: .leading, spacing: 12) {
-                RowLabel("EFFECTS", "tap on, tap off · pad 8: hold")
-                HStack(spacing: 16) { ForEach(4..<8, id: \.self) { PadView(i: $0) } }
-                RowLabel("DRUM ROLLS", "hold to play").padding(.top, 10)
-                HStack(spacing: 16) { ForEach(0..<4, id: \.self) { PadView(i: $0) } }
-            }
-        }
-    }
-}
 struct RowLabel: View {
     let a: String, b: String
     init(_ a: String, _ b: String) { self.a = a; self.b = b }
@@ -1530,7 +1518,7 @@ struct SettingsPage: View {
                     row("Play screen") {
                         ModePicker()
                     }
-                    note("Simple: the original ROLLBOX. RMX: everything the RMX-1000 has. LPD8: the RMX layout drawn as your controller.")
+                    note("Simple: the original ROLLBOX. LPD8: everything the RMX-1000 has, drawn as your controller.")
                 }.frame(height: 230)
                 Card("UPDATES", help: "ROLLBOX checks for new versions by itself. When one is ready, a bar appears at the top of the window: one click installs it.") {
                     row("Version") { Text(u.versionText).monospacedDigit().foregroundStyle(.white) }
